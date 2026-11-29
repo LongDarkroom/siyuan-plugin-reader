@@ -207,12 +207,19 @@ export class TranslateHost {
 
   /** 载入持久化设置（onload 阶段调用） */
   async load(): Promise<void> {
+    let raw: any = null;
     try {
-      const raw = await this.plugin?.loadData?.(TRANSLATE_SETTINGS_KEY);
+      raw = await this.plugin?.loadData?.(TRANSLATE_SETTINGS_KEY);
       this.settings = normalizeTranslateSettings(raw || {});
     } catch (e) {
       getLogger().warn("[RE 阅读器] 翻译设置载入失败，使用默认", { error: e });
       this.settings = normalizeTranslateSettings({});
+      raw = null;
+    }
+    // 2026-11-29 一次性清理：normalize 已把非对话模型滤掉并置 modelCleanupDone，
+    // 这里补一次落盘，否则标记永远只在内存里、每次启动都重清一遍。
+    if (raw && typeof raw === "object" && raw.modelCleanupDone !== true) {
+      await this.save();
     }
     try {
       await this.glossary.load((k) => this.plugin?.loadData?.(k));

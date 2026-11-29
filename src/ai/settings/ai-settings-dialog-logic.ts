@@ -69,6 +69,12 @@ function activePlatform(settings: AiSettings): AiPlatform | undefined {
   return list.find((p) => p.id === settings.activePlatformId) || list[0];
 }
 
+/** 当前平台的目录快照（用于脏检查：只拉目录、不加模型也算改动） */
+function activeCatalog(settings: AiSettings): string[] {
+  const catalog = activePlatform(settings)?.modelCatalog;
+  return Array.isArray(catalog) ? catalog.map((m) => String(m)) : [];
+}
+
 /** 深拷贝 + 归一化；坏数据不让窗口炸 */
 export function createDraft(settings: any, prefs: AiPanelPrefs): AiSettingsDraft {
   return {
@@ -110,6 +116,7 @@ function ownedSnapshot(draft: AiSettingsDraft): Record<string, any> {
     apiKey: String(s.apiKey || ""),
     model: String(s.model || "").trim(),
     models: Array.isArray(s.models) ? s.models.map((m) => String(m)) : [],
+    modelCatalog: activeCatalog(s),
     temperature: Number(s.temperature),
     maxTokens: Number(s.maxTokens),
     modelParams: s.modelParams || {},
@@ -234,6 +241,7 @@ export function buildSettingsPatch(draft: AiSettingsDraft): Record<string, any> 
       baseUrl,
       apiKey,
       models,
+      modelCatalog: models,
       modelParams: clone(s.modelParams || {}),
     });
     activeId = "reader-ai";
@@ -242,6 +250,10 @@ export function buildSettingsPatch(draft: AiSettingsDraft): Record<string, any> 
     target.baseUrl = baseUrl;
     target.apiKey = apiKey;
     target.models = models;
+    // 目录至少覆盖已启用项，避免「手动加的模型不在目录里」导致管理表标不出状态
+    const catalog = Array.isArray(target.modelCatalog) ? target.modelCatalog.map((m) => String(m)) : [];
+    for (const m of models) if (!catalog.includes(m)) catalog.push(m);
+    target.modelCatalog = catalog;
     target.modelParams = clone(s.modelParams || {});
     activeId = target.id;
   }

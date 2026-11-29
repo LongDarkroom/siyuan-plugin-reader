@@ -359,6 +359,8 @@
   let copiedErrorId = "";
   /** P4-C：底栏模型快切气泡 */
   let modelMenu = false;
+  /** 快切气泡的搜索词（模型多时不必滚半天） */
+  let modelQuery = "";
 
   let composer: any = undefined;
   let composerHasText = false;
@@ -1946,11 +1948,18 @@
     return Array.from(new Set(list));
   }
 
+  function modelMatches(): string[] {
+    const q = modelQuery.trim().toLowerCase();
+    const list = modelOptions();
+    return q ? list.filter((m) => m.toLowerCase().includes(q)) : list;
+  }
+
   function onModelPill(): void {
     if (!isAiReady(cred) || modelOptions().length < 1) {
       openSettings();
       return;
     }
+    modelQuery = "";
     modelMenu = !modelMenu;
   }
 
@@ -3547,19 +3556,32 @@
         {#if modelMenu}
           <div class="ai-model-pop" role="menu" aria-label={t("切换模型")}>
             <div class="ai-model-pop-hd">{t("切换模型")}</div>
-            {#each modelOptions() as name (name)}
-              <button
-                class="ai-model-opt"
-                class:on={name === cred.model}
-                role="menuitemradio"
-                aria-checked={name === cred.model}
-                title={name}
-                on:click={() => pickModel(name)}
-              >
-                <span class="ai-model-check" aria-hidden="true">{name === cred.model ? "✓" : ""}</span>
-                <span class="ai-model-opt-name">{name}</span>
-              </button>
-            {/each}
+            {#if modelOptions().length > 5}
+              <input
+                class="ai-model-search"
+                type="search"
+                placeholder={t("搜索模型…")}
+                bind:value={modelQuery}
+              />
+            {/if}
+            <div class="ai-model-list">
+              {#each modelMatches() as name (name)}
+                <button
+                  class="ai-model-opt"
+                  class:on={name === cred.model}
+                  role="menuitemradio"
+                  aria-checked={name === cred.model}
+                  title={name}
+                  on:click={() => pickModel(name)}
+                >
+                  <span class="ai-model-check" aria-hidden="true">{name === cred.model ? "✓" : ""}</span>
+                  <span class="ai-model-opt-name">{name}</span>
+                </button>
+              {/each}
+              {#if !modelMatches().length}
+                <div class="ai-model-empty">{t("没有匹配的模型")}</div>
+              {/if}
+            </div>
             <button class="ai-model-more" on:click={() => { modelMenu = false; openSettings(); }}>
               {t("模型设置…")}
             </button>
@@ -5060,8 +5082,8 @@
     bottom: calc(100% + 8px);
     z-index: 40;
     width: min(260px, 86%);
-    max-height: 260px;
-    overflow-y: auto;
+    max-height: 280px;
+    overflow: hidden;
     padding: 5px;
     border: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.1));
     border-radius: 10px;
@@ -5072,6 +5094,27 @@
     padding: 4px 8px 6px;
     font-size: 11px;
     color: var(--re-ai-muted);
+  }
+  .ai-model-search {
+    display: block;
+    width: calc(100% - 10px);
+    margin: 0 5px 5px;
+    padding: 5px 8px;
+    border: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.12));
+    border-radius: 7px;
+    background: var(--b3-theme-background, #fff);
+    color: inherit;
+    font-size: 12px;
+    box-sizing: border-box;
+  }
+  .ai-model-list {
+    max-height: 190px;
+    overflow-y: auto;
+  }
+  .ai-model-empty {
+    padding: 8px;
+    color: var(--re-ai-muted);
+    font-size: 11px;
   }
   .ai-model-opt {
     display: flex;

@@ -14,6 +14,8 @@
   import { t } from "../../i18n/index.ts";
   import { fetchModelList } from "../ai-client.ts";
   import { portal } from "../../utils/portal.ts";
+  import { classifyModel, cleanupNonChatModels, isChatModel, type ModelKind } from "../model-classify.ts";
+  import type { AiPlatform } from "../ai-settings.ts";
   import {
     createDraft,
     isDirty,
@@ -102,15 +104,19 @@
   let saveError = "";
   let confirmDiscard = false;
   let showKey = false;
-  let modelInput = "";
-  /** 模型列表默认折叠，只留「N 个已启用 + 管理」，避免几十个标签铺满 */
-  let modelsOpen = false;
+  /** 模型区：列表常驻、点行即切换；手动添加收进二级输入 */
   let modelQuery = "";
+  let manualOpen = false;
+  let manualName = "";
   /** 拉取模型后的多选弹层：先选再入库，不再一股脑全合并 */
   let pickerOpen = false;
   let pickerList: string[] = [];
   let pickerQuery = "";
   let pickerChecked = new Set<string>();
+  /** 弹层里的「其他模型」默认折叠，避免一屏全是向量/生图模型 */
+  let pickerOtherOpen = false;
+  /** 管理表拖动排序的源模型名（空 = 没在拖） */
+  let dragName = "";
   let conn: { state: "idle" | "loading" | "ok" | "err"; text: string } = { state: "idle", text: "" };
   let dialogEl: HTMLDivElement | undefined = undefined;
   let previousFocus: Element | null = null;
@@ -131,6 +137,12 @@
   $: autoRenamePlatform = platforms.find((p) => p.id === autoRenamePlatformId) || null;
   $: autoRenameModels = autoRenamePlatform?.models || [];
   $: currentPlatform = platforms.find((p) => p.id === draft?.settings.activePlatformId) || platforms[0] || null;
+  $: catalog = (currentPlatform?.modelCatalog || []).filter(Boolean);
+  $: pickerQ = pickerQuery.trim().toLowerCase();
+  $: pickerChat = pickerList.filter((m) => isChatModel(m) && (!pickerQ || m.toLowerCase().includes(pickerQ)));
+  $: pickerOther = pickerList.filter((m) => !isChatModel(m) && (!pickerQ || m.toLowerCase().includes(pickerQ)));
+  /** 搜索时自动展开「其他模型」，否则匹配到的内容藏在折叠区里像丢了 */
+  $: pickerShowOther = pickerOtherOpen || !!pickerQ;
   $: autoRenamePromptText = String(draft?.settings.autoRenamePrompt || "");
   $: autoRenamePromptLen = autoRenamePromptText.length;
 
@@ -230,13 +242,19 @@
     setS({ autoRenamePrompt: DEFAULT_AUTO_RENAME_PROMPT });
   }
 
-  function addModel(name: string): void {
+  /** 手动添加（网关/不提供 /models 的端点）；已有则直接设为当前 */
+  function submitManualModel(): void {
     if (!draft) return;
-    const m = String(name || "").trim();
+    const m = manualName.trim();
     if (!m) return;
-    const next = models.includes(m) ? models.slice() : [...models, m];
-    setS({ models: next, model: draft.settings.model || m });
-    modelInput = "";
+    if (models.includes(m)) {
+      setS({ model: m });
+    } else {
+      setS({ models: [...models, m], model: draft.settings.model || m });
+      conn = { state: "ok", text: t("已加入 {n} 个模型", { n: 1 }) };
+    }
+    manualName = "";
+    manualOpen = false;
   }
 
   function removeModel(name: string): void {
@@ -246,11 +264,69 @@
     setS({ models: next, model: selected });
   }
 
+  /** 只改当前平台（目录等平台级字段不能走顶层镜像） */
+  function setActivePlatform(patch: Partial<AiPlatform>): void {
+    if (!draft) return;
+    const list = draft.settings.platforms || [];
+    if (!list.length) return;
+    const id = draft.settings.activePlatformId;
+    const next = list.map((p) => (p.id === id ? { ...p, ...patch } : p));
+    setS({ platforms: next });
+  }
+
+  function mergeCatalog(list: string[]): string[] {
+    const out = catalog.slice();
+    for (const m of list) if (!out.includes(m)) out.push(m);
+    return out;
+  }
+
+  const KIND_LABEL: Record<ModelKind, string> = {
+    chat: "对话",
+    embedding: "向量",
+    rerank: "重排",
+    audio: "语音",
+    image: "生图",
+    video: "视频",
+    moderation: "审核",
+  };
+
+  function kindLabel(name: string): string {
+    return t(KIND_LABEL[classifyModel(name)] || "其他");
+  }
+
+  /** 拖动排序（过滤状态下禁用，避免把「搜索结果的位置」误当成全表位置） */
+  function moveModel(from: string, to: string): void {
+    if (!draft || !from || from === to || modelQuery.trim()) return;
+    const next = models.slice();
+    const i = next.indexOf(from);
+    const j = next.indexOf(to);
+    if (i < 0 || j < 0) return;
+    next.splice(i, 1);
+    next.splice(j, 0, from);
+    setS({ models: next });
+  }
+
+  /** 一键清理当前平台的非对话模型；当前模型无论叫什么名字都保留 */
+  function cleanupModels(): void {
+    if (!draft) return;
+    const keep = draft.settings.model;
+    const kept = cleanupNonChatModels(models, keep);
+    const removed = models.length - kept.length;
+    if (!removed) {
+      conn = { state: "ok", text: t("没有可清理的非对话模型") };
+      return;
+    }
+    const nextModel = kept.includes(keep) ? keep : kept[0] || "";
+    setS({ models: kept, model: nextModel });
+    conn = { state: "ok", text: t("已清理 {n} 个非对话模型", { n: removed }) };
+  }
+
   /* ── 拉取模型：先多选再入库 ─────────────────────────────── */
   function openPicker(list: string[]): void {
     pickerList = list;
     pickerQuery = "";
     pickerChecked = new Set<string>();
+    pickerOtherOpen = false;
     pickerOpen = true;
   }
 
@@ -258,30 +334,21 @@
     pickerOpen = false;
   }
 
-  function pickerVisible(): string[] {
-    const q = pickerQuery.trim().toLowerCase();
-    return q ? pickerList.filter((m) => m.toLowerCase().includes(q)) : pickerList;
-  }
-
   function togglePick(m: string, on: boolean): void {
+    if (models.includes(m)) return;
     if (on) pickerChecked.add(m);
     else pickerChecked.delete(m);
     pickerChecked = pickerChecked;
   }
 
-  function setAllPicked(on: boolean): void {
-    pickerVisible().forEach((m) => {
-      if (on) pickerChecked.add(m);
-      else pickerChecked.delete(m);
-    });
-    pickerChecked = pickerChecked;
-  }
-
   function confirmPick(): void {
     if (!draft) return;
-    const picked = pickerList.filter((m) => pickerChecked.has(m));
-    const known = new Set(models);
-    const next = [...models, ...picked.filter((m) => !known.has(m))];
+    const picked = pickerList.filter((m) => pickerChecked.has(m) && !models.includes(m));
+    if (!picked.length) {
+      pickerOpen = false;
+      return;
+    }
+    const next = [...models, ...picked];
     setS({ models: next, model: draft.settings.model || next[0] || "" });
     pickerOpen = false;
     conn = { state: "ok", text: t("已加入 {n} 个模型", { n: picked.length }) };
@@ -314,14 +381,17 @@
       const list = await fetchModelList(baseUrl, String(draft.settings.apiKey || ""));
       const spent = Math.max(1, Date.now() - started);
       if (merge) {
+        // 目录与启用的分层：/v1/models 全量进目录，加入仍靠用户逐个勾选
+        setActivePlatform({ modelCatalog: mergeCatalog(list) });
+        openPicker(list);
         const known = new Set(models);
-        const available = list.filter((m) => !known.has(m));
-        if (!available.length) {
-          conn = { state: "ok", text: t("已拉取 {n} 个模型，全部已在列表中", { n: list.length }) };
-          return;
-        }
-        openPicker(available);
-        conn = { state: "ok", text: t("已拉取 {n} 个模型，请选择要加入的", { n: list.length }) };
+        const fresh = list.filter((m) => !known.has(m)).length;
+        conn = {
+          state: "ok",
+          text: fresh
+            ? t("已拉取 {n} 个模型，请选择要加入的", { n: list.length })
+            : t("已更新模型目录：{n} 个，均已启用", { n: list.length }),
+        };
         return;
       }
       conn = {
@@ -573,72 +643,88 @@
             </div>
 
             <div class="ai-set-field" class:err={!!errorFor("model")}>
-              <span class="ai-set-label">{t("默认模型")}</span>
-              <div class="ai-set-inline">
-                <input
-                  class="ai-set-input"
-                  data-field="model"
-                  type="text"
-                  spellcheck="false"
-                  list="ai-set-model-list"
-                  placeholder="deepseek-ai/DeepSeek-V3"
-                  value={draft.settings.model}
-                  on:input={(e) => setS({ model: textFrom(e) })}
-                />
-                <datalist id="ai-set-model-list">
-                  {#each models as m (m)}<option value={m}></option>{/each}
-                </datalist>
-                <button class="ai-set-mini" disabled={!String(draft.settings.model || "").trim()} on:click={() => addModel(draft?.settings.model || "")}>
-                  {t("加入列表")}
-                </button>
-              </div>
-              {#if errorFor("model")}<span class="ai-set-err">{errorFor("model")}</span>{/if}
-            </div>
-
-            <div class="ai-set-field">
               <div class="ai-set-labelrow">
-                <span class="ai-set-label">{t("模型列表")}</span>
-                <span class="ai-set-meta">{models.length} {t("个已启用")}</span>
-                <button class="ai-set-mini" aria-expanded={modelsOpen} on:click={() => (modelsOpen = !modelsOpen)}>
-                  {modelsOpen ? t("收起") : t("管理")}
+                <span class="ai-set-label">{t("已启用模型")}</span>
+                <span class="ai-set-meta">{models.length} {t("个已启用")}{#if catalog.length} · {t("目录 {n}", { n: catalog.length })}{/if}</span>
+              </div>
+              <div class="ai-set-toolbar">
+                <button class="ai-set-mini" disabled={conn.state === "loading"} on:click={() => runFetch(true)}>
+                  {conn.state === "loading" ? t("连接中…") : t("拉取模型")}
+                </button>
+                <button class="ai-set-mini" aria-expanded={manualOpen} on:click={() => (manualOpen = !manualOpen)}>
+                  {t("手动添加")}
+                </button>
+                <span class="ai-set-toolbar-gap"></span>
+                <button class="ai-set-mini" on:click={cleanupModels}>{t("清理非对话模型")}</button>
+                <button class="ai-set-mini" disabled={conn.state === "loading"} on:click={() => runFetch(false)}>
+                  {t("测试连接")}
                 </button>
               </div>
-              {#if !modelsOpen}
-                <span class="ai-set-help">
-                  {model ? t("当前使用 {name}", { name: model }) : t("还没有模型；填写后点「加入列表」")}
-                </span>
-              {:else}
-                <div class="ai-set-model-mgr">
+
+              {#if manualOpen}
+                <div class="ai-set-inline ai-set-manual">
                   <input
                     class="ai-set-input"
-                    type="search"
-                    placeholder={t("搜索已启用的模型")}
-                    bind:value={modelQuery}
+                    type="text"
+                    spellcheck="false"
+                    placeholder={t("输入模型 ID")}
+                    bind:value={manualName}
+                    on:keydown={(e) => {
+                      if (e.key === "Enter" && !e.isComposing) submitManualModel();
+                    }}
                   />
-                  <div class="ai-set-chips ai-set-chips--scroll">
-                    {#each modelMatches as m (m)}
-                      <span class="ai-set-tag" class:on={m === draft.settings.model}>
-                        <button class="ai-set-tag-main" on:click={() => setS({ model: m })} title={m}>{m}</button>
-                        <button class="ai-set-tag-x" aria-label={t("从列表移除 {name}", { name: m })} on:click={() => removeModel(m)}>×</button>
-                      </span>
-                    {/each}
-                    {#if !models.length}<span class="ai-set-empty">{t("还没有模型；填写后点「加入列表」")}</span>{/if}
-                    {#if models.length && !modelMatches.length}<span class="ai-set-empty">{t("没有匹配的模型")}</span>{/if}
-                  </div>
-                  <div class="ai-set-inline ai-set-inline--end">
-                    <button class="ai-set-mini" disabled={conn.state === "loading"} on:click={() => runFetch(true)}>
-                      {conn.state === "loading" ? t("连接中…") : t("拉取模型")}
-                    </button>
-                    <button class="ai-set-mini" disabled={conn.state === "loading"} on:click={() => runFetch(false)}>
-                      {t("测试连接")}
-                    </button>
-                  </div>
-                  {#if conn.state === "ok"}
-                    <span class="ai-set-help ok">{conn.text}</span>
-                  {:else if conn.state === "err"}
-                    <span class="ai-set-help err">{conn.text}</span>
-                  {/if}
+                  <button class="ai-set-mini" disabled={!manualName.trim()} on:click={submitManualModel}>{t("添加")}</button>
+                  <button class="ai-set-mini" on:click={() => { manualOpen = false; manualName = ""; }}>{t("取消")}</button>
                 </div>
+              {/if}
+
+              {#if models.length > 8}
+                <input
+                  class="ai-set-input"
+                  type="search"
+                  placeholder={t("搜索已启用的模型")}
+                  bind:value={modelQuery}
+                />
+              {/if}
+
+              <div class="ai-set-rows ai-set-rows--scroll" role="list" data-field="model" tabindex="-1">
+                {#each modelMatches as m (m)}
+                  <div
+                    class="ai-set-row"
+                    class:on={m === draft.settings.model}
+                    class:dragging={dragName === m}
+                    role="listitem"
+                    draggable={!modelQuery.trim()}
+                    on:dragstart={() => (dragName = m)}
+                    on:dragover|preventDefault={() => {}}
+                    on:drop={() => {
+                      moveModel(dragName, m);
+                      dragName = "";
+                    }}
+                    on:dragend={() => (dragName = "")}
+                  >
+                    <span class="ai-set-row-grip" title={t("拖动排序")} aria-hidden="true">⠿</span>
+                    <button class="ai-set-row-main" on:click={() => setS({ model: m })} title={m}>
+                      <span class="ai-set-row-dot" aria-hidden="true"></span>
+                      <span class="ai-set-row-name">{m}</span>
+                      {#if !isChatModel(m)}<span class="ai-set-row-kind">{kindLabel(m)}</span>{/if}
+                    </button>
+                    {#if m === draft.settings.model}<span class="ai-set-row-cur">{t("当前")}</span>{/if}
+                    <button class="ai-set-row-x" aria-label={t("从列表移除 {name}", { name: m })} on:click={() => removeModel(m)}>×</button>
+                  </div>
+                {/each}
+                {#if !models.length}<span class="ai-set-empty">{t("还没有模型，先拉取或手动添加。")}</span>{/if}
+                {#if models.length && !modelMatches.length}<span class="ai-set-empty">{t("没有匹配的模型")}</span>{/if}
+              </div>
+
+              {#if models.length > 12}
+                <span class="ai-set-help">{t("常用模型建议精简到 12 个以内，下拉切换更顺手。")}</span>
+              {/if}
+              {#if errorFor("model")}<span class="ai-set-err">{errorFor("model")}</span>{/if}
+              {#if conn.state === "ok"}
+                <span class="ai-set-help ok">{conn.text}</span>
+              {:else if conn.state === "err"}
+                <span class="ai-set-help err">{conn.text}</span>
               {/if}
             </div>
 
@@ -1055,17 +1141,51 @@
             bind:value={pickerQuery}
           />
           <div class="ai-set-pick-list">
-            {#each pickerVisible() as m (m)}
-              <label class="ai-set-pick-item" class:on={pickerChecked.has(m)}>
-                <input type="checkbox" checked={pickerChecked.has(m)} on:change={(e) => togglePick(m, checkedFrom(e))} />
-                <span title={m}>{m}</span>
+            <div class="ai-set-pick-group">{t("对话模型")} · {pickerChat.length}</div>
+            {#each pickerChat as m (m)}
+              {@const enabled = models.includes(m)}
+              <label class="ai-set-pick-item" class:on={pickerChecked.has(m)} class:off={enabled}>
+                <input
+                  type="checkbox"
+                  disabled={enabled}
+                  checked={enabled || pickerChecked.has(m)}
+                  on:change={(e) => togglePick(m, checkedFrom(e))}
+                />
+                <span class="ai-set-pick-name" title={m}>{m}</span>
+                {#if enabled}<span class="ai-set-pick-tag">{t("已启用")}</span>{/if}
               </label>
             {/each}
-            {#if !pickerVisible().length}<span class="ai-set-empty">{t("没有匹配的模型")}</span>{/if}
+
+            {#if pickerOther.length}
+              <button
+                class="ai-set-pick-group ai-set-pick-toggle"
+                aria-expanded={pickerShowOther}
+                on:click={() => (pickerOtherOpen = !pickerOtherOpen)}
+              >
+                <span>{t("其他模型")} · {pickerOther.length}</span>
+                <span class="ai-set-pick-fold">{pickerShowOther ? t("收起") : t("展开")}</span>
+              </button>
+              {#if pickerShowOther}
+                {#each pickerOther as m (m)}
+                  {@const enabled = models.includes(m)}
+                  <label class="ai-set-pick-item" class:on={pickerChecked.has(m)} class:off={enabled}>
+                    <input
+                      type="checkbox"
+                      disabled={enabled}
+                      checked={enabled || pickerChecked.has(m)}
+                      on:change={(e) => togglePick(m, checkedFrom(e))}
+                    />
+                    <span class="ai-set-pick-name" title={m}>{m}</span>
+                    <span class="ai-set-pick-kind">{kindLabel(m)}</span>
+                    {#if enabled}<span class="ai-set-pick-tag">{t("已启用")}</span>{/if}
+                  </label>
+                {/each}
+              {/if}
+            {/if}
+            {#if !pickerChat.length && !pickerOther.length}<span class="ai-set-empty">{t("没有匹配的模型")}</span>{/if}
           </div>
           <div class="ai-set-pick-foot">
-            <button class="ai-set-mini" on:click={() => setAllPicked(true)}>{t("全选")}</button>
-            <button class="ai-set-mini" on:click={() => setAllPicked(false)}>{t("清空")}</button>
+            <span class="ai-set-pick-hint">{t("已启用的模型不会重复加入")}</span>
             <span class="ai-set-pick-gap"></span>
             <button class="ai-set-mini" on:click={closePicker}>{t("取消")}</button>
             <button
@@ -1454,11 +1574,6 @@
     min-width: 0;
   }
 
-  .ai-set-inline--end {
-    justify-content: flex-end;
-    margin-top: 8px;
-  }
-
   .ai-set-mini {
     flex: 0 0 auto;
     height: 30px;
@@ -1617,27 +1732,169 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .ai-set-model-mgr {
+  /* 模型管理表：一行一个，点行即切换；可拖动排序 / 删除 */
+  .ai-set-toolbar {
     display: flex;
-    flex-direction: column;
-    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
     min-width: 0;
   }
 
-  .ai-set-chips--scroll {
-    max-height: 136px;
+  .ai-set-toolbar-gap {
+    flex: 1;
+    min-width: 8px;
+  }
+
+  .ai-set-manual {
+    margin-top: 2px;
+  }
+
+  .ai-set-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ai-set-rows--scroll {
+    max-height: 208px;
     overflow-y: auto;
-    overflow-x: hidden;
     padding: 2px 2px 2px 0;
   }
 
-  .ai-set-chips--scroll::-webkit-scrollbar {
+  .ai-set-rows--scroll::-webkit-scrollbar {
     width: 8px;
   }
 
-  .ai-set-chips--scroll::-webkit-scrollbar-thumb {
+  .ai-set-rows--scroll::-webkit-scrollbar-thumb {
     background: var(--set-line);
     border-radius: 99px;
+  }
+
+  .ai-set-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 30px;
+    padding: 0 4px 0 2px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+  }
+
+  .ai-set-row:hover {
+    background: var(--set-canvas);
+  }
+
+  .ai-set-row.on {
+    border-color: var(--set-line);
+    background: var(--set-canvas);
+  }
+
+  .ai-set-row.on .ai-set-row-name {
+    font-weight: 600;
+  }
+
+  /* 当前模型指示：几何圆点，避免 ✓ 字形偏基线；类名不与复选框的 .ai-set-check 冲突 */
+  .ai-set-row-dot {
+    flex: none;
+    width: 14px;
+    height: 14px;
+    box-sizing: border-box;
+    border: 1px solid var(--set-line);
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .ai-set-row-dot::after {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--set-ink);
+    opacity: 0;
+  }
+
+  .ai-set-row.on .ai-set-row-dot {
+    border-color: var(--set-ink);
+  }
+
+  .ai-set-row.on .ai-set-row-dot::after {
+    opacity: 1;
+  }
+
+  .ai-set-row.dragging {
+    opacity: 0.45;
+  }
+
+  .ai-set-row-grip {
+    flex: none;
+    width: 14px;
+    color: var(--set-faint);
+    font-size: 11px;
+    line-height: 18px;
+    text-align: center;
+    cursor: grab;
+    user-select: none;
+  }
+
+  .ai-set-row-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 4px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .ai-set-row-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ai-set-row-kind {
+    flex: none;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--set-paper);
+    color: var(--set-muted);
+    font-size: 10px;
+    line-height: 15px;
+  }
+
+  .ai-set-row-cur {
+    flex: none;
+    font-size: 10px;
+    color: var(--set-muted);
+  }
+
+  .ai-set-row-x {
+    flex: none;
+    width: 22px;
+    height: 26px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--set-faint);
+    font-size: 15px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .ai-set-row-x:hover {
+    background: var(--set-paper);
+    color: var(--set-danger);
   }
 
   /* 拉取模型多选弹层：铺满整窗，先选再入库，不把几十个标签直接倒进列表 */
@@ -1722,6 +1979,67 @@
     white-space: nowrap;
   }
 
+  .ai-set-pick-item.off {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .ai-set-pick-item.off:hover {
+    background: transparent;
+  }
+
+  .ai-set-pick-group {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 7px 8px 4px;
+    border: 0;
+    background: transparent;
+    color: var(--set-muted);
+    font-size: 10px;
+    text-align: left;
+  }
+
+  .ai-set-pick-toggle {
+    border-radius: 6px;
+    cursor: pointer;
+  }
+
+  .ai-set-pick-toggle:hover {
+    background: var(--set-canvas);
+  }
+
+  .ai-set-pick-fold {
+    color: var(--set-faint);
+  }
+
+  .ai-set-pick-name {
+    flex: 1;
+  }
+
+  .ai-set-pick-kind,
+  .ai-set-pick-tag {
+    flex: none;
+    padding: 0 5px;
+    border-radius: 5px;
+    background: var(--set-canvas);
+    color: var(--set-muted);
+    font-size: 10px;
+    line-height: 16px;
+  }
+
+  .ai-set-pick-tag {
+    border: 1px solid var(--set-line);
+    background: var(--set-paper);
+  }
+
+  .ai-set-pick-hint {
+    font-size: 10px;
+    color: var(--set-faint);
+  }
+
   .ai-set-pick-item input {
     accent-color: var(--set-ink);
     flex: none;
@@ -1761,52 +2079,6 @@
     background: #1a1a1a;
     border-color: #1a1a1a;
     color: #fff;
-  }
-
-  .ai-set-tag {
-    display: inline-flex;
-    align-items: center;
-    max-width: 100%;
-    border: 1px solid var(--set-line);
-    border-radius: 999px;
-    background: var(--set-paper);
-    overflow: hidden;
-  }
-
-  .ai-set-tag.on {
-    border-color: #1a1a1a;
-    background: #1a1a1a;
-    color: #fff;
-  }
-
-  .ai-set-tag-main {
-    max-width: 220px;
-    height: 27px;
-    padding: 0 4px 0 11px;
-    border: 0;
-    background: transparent;
-    color: inherit;
-    font-size: 11px;
-    cursor: pointer;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .ai-set-tag-x {
-    width: 22px;
-    height: 27px;
-    border: 0;
-    background: transparent;
-    color: inherit;
-    opacity: 0.55;
-    cursor: pointer;
-    font-size: 13px;
-    line-height: 1;
-  }
-
-  .ai-set-tag-x:hover {
-    opacity: 1;
   }
 
   .ai-set-empty {
@@ -2008,10 +2280,10 @@
   .ai-set-textarea:focus-visible,
   .ai-set-mini:focus-visible,
   .ai-set-chip:focus-visible,
-  .ai-set-tag-main:focus-visible,
-  .ai-set-tag-x:focus-visible,
   .ai-set-seg button:focus-visible,
-  .ai-set-btn:focus-visible {
+  .ai-set-btn:focus-visible,
+  .ai-set-row-main:focus-visible,
+  .ai-set-row-x:focus-visible {
     outline: 2px solid var(--set-accent-strong);
     outline-offset: 1px;
   }

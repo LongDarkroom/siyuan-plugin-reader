@@ -14,6 +14,7 @@
 
 import { PLATFORM_PRESETS } from "./settings/ai-platform-presets.ts";
 import { AUTO_RENAME_PROMPT_MAX, DEFAULT_AUTO_RENAME_PROMPT } from "./auto-title.ts";
+import { cleanupNonChatModels } from "./model-classify.ts";
 
 /** AI 设置（持久化于 hiword-ai.json） */
 export interface AiSettings {
@@ -52,6 +53,12 @@ export interface AiSettings {
   platforms?: AiPlatform[];
   /** 当前选中的平台 id（面板两级选择器即时持久化） */
   activePlatformId?: string;
+  /**
+   * 一次性迁移标记（2026-11-29）：旧版本把 /v1/models 的全部结果合并进 models，
+   * 导致几十个向量/生图/语音模型混进切换器。首次载入时自动清掉非对话模型并置 true，
+   * 之后不再动用户的模型列表（用户手动加回来的就算数）。
+   */
+  modelCleanupDone?: boolean;
   /** 对话导出 */
   exportNotebookId: string; // 导出目标笔记本 ID（空=收集箱）
   /** 记忆文档 */
@@ -196,7 +203,14 @@ export interface AiPlatform {
   name: string;
   baseUrl: string;
   apiKey: string;
+  /** 已启用的模型（面板切换 / 设置表格里编辑的就是它） */
   models: string[];
+  /**
+   * 平台目录：/v1/models 拉取到的全量清单（含未启用项）。
+   * 与 models 分层——目录 = 平台有什么，models = 用户要用什么。
+   * 设置窗口的「拉取模型」只更新目录，加入仍由用户逐个勾选。
+   */
+  modelCatalog?: string[];
   modelParams?: Record<string, ModelParamOverride>;
   /** 固定平台（硅基流动）：不可删除、不可改名；保证列表永远非空 */
   fixed?: boolean;
@@ -265,6 +279,7 @@ function normalizePlatform(p: any): AiPlatform {
     baseUrl,
     apiKey: str(p?.apiKey, "").trim(),
     models: strArr(p?.models, []),
+    modelCatalog: strArr(p?.modelCatalog, []),
     modelParams: modelParamsOf(p?.modelParams),
     fixed: p?.fixed === true || id === "siliconflow",
   };
@@ -424,6 +439,8 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   // 2026-09-07 改动点 1/2/3：平台列表（单一真源）；新建用户即带硅基流动固定平台
   platforms: [defaultSiliconflowPlatform()],
   activePlatformId: "siliconflow",
+  // 新建用户没有历史脏列表，直接视为已清理
+  modelCleanupDone: true,
   temperature: 0.3,
   maxTokens: 2048,
   // 2026-08-21 精简：contextWindow/topP/frequencyPenalty/presencePenalty/timeoutSec/autoContinue/transportMode/sendShortcut 已删除
@@ -597,9 +614,21 @@ function strArr(v: any, fallback: string[]): string[] {
 export function normalizeAiSettings(raw: any): AiSettings {
   const r = raw && typeof raw === "object" ? raw : {};
   // 2026-09-07 改动点 1/2/3：解析平台列表（含旧扁平迁移），并同步顶层镜像字段
-  const { platforms, activePlatformId } = platformsOf(r);
+  const parsed = platformsOf(r);
+  const activePlatformId = parsed.activePlatformId;
+  // 2026-11-29 一次性清理：旧版「拉取模型」会把 /v1/models 全量合并进 models，
+  // 向量/重排/语音/生图模型混在切换器里。没有标记的老数据在这里清一次，
+  // 当前模型无条件保留（用户可能就是靠自定义命名的对话模型在用）。
+  const cleanupPending = r.modelCleanupDone !== true;
+  const topModelWanted = str(r.model, "").trim();
+  const platforms = cleanupPending
+    ? parsed.platforms.map((p) => ({ ...p, models: cleanupNonChatModels(p.models, topModelWanted) }))
+    : parsed.platforms;
+  const flatModels = cleanupPending
+    ? cleanupNonChatModels(strArr(r.models, []), topModelWanted)
+    : strArr(r.models, []);
   const activePlat = activePlatformOf({ platforms, activePlatformId }) || platforms[0];
-  const syncedModels = activePlat?.models && activePlat.models.length ? activePlat.models : strArr(r.models, []);
+  const syncedModels = activePlat?.models && activePlat.models.length ? activePlat.models : flatModels;
   // 命名平台必须存在于平台列表；不存在就回到「跟随当前」，模型随之清空。
   // 指定平台时模型不在该平台列表里 → 回落第一个，避免请求带着无效模型。
   const renamePlatformWanted = str(r.autoRenamePlatformId, "").trim();
@@ -625,6 +654,7 @@ export function normalizeAiSettings(raw: any): AiSettings {
     modelParams: { ...(activePlat?.modelParams || modelParamsOf(r.modelParams)) },
     platforms,
     activePlatformId,
+    modelCleanupDone: true,
     temperature: num(r.temperature, 0.3, 0, 2),
     maxTokens: Math.round(num(r.maxTokens, 2048, 16, 32768)),
     // 2026-08-21 精简：contextWindow/topP/frequencyPenalty/presencePenalty/timeoutSec/autoContinue/transportMode/sendShortcut 已删除
