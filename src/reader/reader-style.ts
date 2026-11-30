@@ -2292,12 +2292,12 @@ export function layoutMarginStyles(input?: {
     ? "0px"
     : input?.followSiyuanMargin && input?.sideMarginPx
       ? `${input.sideMarginPx.left}px`
-      : `${((100 - (input?.widthPct ?? 80)) / 2).toFixed(2)}%`;
+      : `${((100 - (input?.widthPct ?? 75)) / 2).toFixed(2)}%`;
   const sideR = input?.widthMode === "fixed"
     ? "0px"
     : input?.followSiyuanMargin && input?.sideMarginPx
       ? `${input.sideMarginPx.right}px`
-      : `${((100 - (input?.widthPct ?? 80)) / 2).toFixed(2)}%`;
+      : `${((100 - (input?.widthPct ?? 75)) / 2).toFixed(2)}%`;
   // 2026-10-07：分栏数。1=单栏（不输出 column-count，避免干扰书籍自身的多栏样式
   //   ——有些 EPUB 正文本身就是多栏排版，硬写 column-count:1 会把它压平）。
   //   >1 时才输出，与 column-gap 配套生效。

@@ -5,7 +5,7 @@
   不必改任何组件。新增控件类型只需在这里加一个分支。
 -->
 <script lang="ts">
-  import { onMount, onDestroy } from "svelte";
+  import { onMount, onDestroy, tick } from "svelte";
   import { get } from "svelte/store";
   import { t } from "../../i18n/index.ts";
   import { getByPath, setByPath, type RowDef } from "./settings-schema.ts";
@@ -212,6 +212,54 @@
 
   function emit(v: any) {
     onChange(row.path, v);
+  }
+
+  /* ================= 数值双击输入（2026-11-30）=================
+   * ± 按钮仍按 row.step 粗调（如页宽 5%），但用户想精调时双击中间的数值直接输入。
+   * ⚠️ 手输值**不能**走 clampNum / snapToStep：那会把输入的 87% 吸附回 85%，
+   *    等于「精调入口」形同虚设。这里只做 min/max 夹紧（clampRange），
+   *    step 只作为输入框的原生微调提示，不约束手输结果。
+   * ================================================================= */
+  let editing = false;
+  let editDraft = "";
+  let editInputEl: HTMLInputElement | null = null;
+
+  /** 手输值边界：只夹紧范围，不做 step 吸附 */
+  function clampRange(v: number): number {
+    let n = Number(v);
+    if (Number.isNaN(n)) return v;
+    if (row.min != null) n = Math.max(row.min, n);
+    if (row.max != null) n = Math.min(row.max, n);
+    return n;
+  }
+
+  function startEdit(): void {
+    if (ro) return;
+    editDraft = String(Number(displaySafe) || 0);
+    editing = true;
+    // tick 后再 focus：编辑态的 input 是条件渲染，必须等 DOM 更新完
+    void tick().then(() => {
+      editInputEl?.focus();
+      editInputEl?.select();
+    });
+  }
+
+  function commitTyped(): void {
+    if (!editing) return;
+    const n = Number(editDraft);
+    editing = false;
+    if (editDraft === "" || Number.isNaN(n)) return;
+    emit(clampRange(n));
+  }
+
+  function onEditKeydown(e: KeyboardEvent): void {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commitTyped();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      editing = false;
+    }
   }
 
   /**
@@ -454,9 +502,30 @@
       {:else if row.ctrl === "stepper"}
         <div class="rw-stepper">
           <button type="button" aria-label="−" disabled={ro} on:click={() => stepBy(-1)}>−</button>
-          <span class="rw-stepper-value">
-            {displaySafe}{row.unit ?? ""}
-          </span>
+          {#if editing}
+            <input
+              class="rw-stepper-input"
+              type="number"
+              min={row.min}
+              max={row.max}
+              step={row.step ?? 1}
+              bind:value={editDraft}
+              bind:this={editInputEl}
+              aria-label={row.label}
+              on:blur={commitTyped}
+              on:keydown={onEditKeydown}
+            />
+          {:else}
+            <span
+              class="rw-stepper-value"
+              class:rw-editable={!ro}
+              role="button"
+              tabindex={ro ? -1 : 0}
+              title={ro ? undefined : t("双击输入数值")}
+              on:dblclick={startEdit}
+              on:keydown={(e) => { if (!ro && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); startEdit(); } }}
+            >{displaySafe}{row.unit ?? ""}</span>
+          {/if}
           <button type="button" aria-label="＋" disabled={ro} on:click={() => stepBy(1)}>＋</button>
         </div>
         {#if isMarginPair}

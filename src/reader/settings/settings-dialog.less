@@ -756,6 +756,30 @@ body.theme--dark :is(.rwd-panel, .cloud-panel) {
   color: var(--rwd-ink, #e8e8ea);
   font-variant-numeric: tabular-nums;
 }
+/* 数值可双击手输（2026-11-30）：平时给一点 hover 反馈，暗示「这里能点」 */
+.rw-stepper-value.rw-editable {
+  cursor: text;
+  border-radius: 6px;
+  transition: background var(--reword-dur-fast) var(--reword-ease);
+}
+.rw-stepper-value.rw-editable:hover {
+  background: var(--rwd-hover2, rgba(255,255,255,0.1));
+}
+.rw-stepper-input {
+  width: 52px;
+  height: 28px;
+  padding: 0 4px;
+  box-sizing: border-box;
+  border: 1px solid var(--b3-theme-primary, #5b7cfa);
+  border-radius: 6px;
+  background: var(--rwd-field, rgba(255,255,255,0.07));
+  color: var(--rwd-ink, #e8e8ea);
+  font-family: inherit;
+  font-size: var(--rwd-fs-value);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  outline: none;
+}
 
 /* ---- 下拉 ---- */
 .rw-select {

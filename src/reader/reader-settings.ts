@@ -811,7 +811,7 @@ export const READER_DEFAULT_SETTINGS: ReaderSettings = {
     marginBottomPx: 44,
     marginLeftPx: 16,
     marginRightPx: 16,
-    widthPct: 80,
+    widthPct: 75,
     widthMode: "pct",
     fixedWidthPx: 720,
     columnGapPx: 16,
@@ -1569,7 +1569,7 @@ export const LAYOUT_PRESETS: Record<
   normal: {
     label: t("标准"),
     hint: t("出厂默认的页宽与节奏，长读最稳"),
-    widthPct: 80,
+    widthPct: 75,
     margins: { top: 24, right: 24, bottom: 44, left: 20 },
     lineHeight: 1.7,
     paragraphSpacing: 0.8,
@@ -1820,6 +1820,21 @@ export class ReaderSettingsStore {
     if (sansIsOld) data.sansSerifFont = NEW_SANS_DEFAULT;
   }
 
+  /**
+   * 一次性迁移（2026-11-30）：本次更新把**所有**设置档的页宽统一到 75%。
+   *
+   * 与 _migrateMargins 不同，这里不判定「仍等于旧默认 80」——用户明确要求
+   * 这次更新后所有人直接看到 75% 的新比例。标记落盘后**只跑一次**：
+   * 之后用户手动调到任意值（含改回 80）都会被尊重，不再被覆盖。
+   */
+  private _migrateWidthPct75(data: any): void {
+    if (!data || typeof data !== "object") return;
+    if (data.__migratedWidthPct75 === true) return;
+    data.__migratedWidthPct75 = true;
+    if (!data.layout || typeof data.layout !== "object") data.layout = {};
+    data.layout.widthPct = 75;
+  }
+
   private _migrateMargins(data: any): void {
     // ⚠️ OLD_DEFAULTS 必须**枚举全部历史默认值**，不是只列第一个。
     //   只写 16 的话：已在上一轮迁到 32 的档（本项目实测档就是 32）
@@ -1904,6 +1919,8 @@ export class ReaderSettingsStore {
       delete data.paragraphHover;
     }
     this._migrateMargins(data);
+    // 2026-11-30：本次一次性把页宽统一到 75%（标记后不再改）
+    this._migrateWidthPct75(data);
     this._migrateTextAlign(data);
     // 2026-11-04：字距/词距 px → em（依赖 fontSize，须在合并默认值前跑）。
     this._migrateSpacingEm(data);

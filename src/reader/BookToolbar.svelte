@@ -11,6 +11,10 @@
   2026-11-14 P1-2：拆成「主键 + ▾」双段 —— 主键保持一键开关的高频路径，
   ▾ 里放低频的整本预翻译 / 翻译设置。菜单自管点击外部与 Esc（父组件的
   closeAllPopovers 不认识它，不能依赖那条链路）。
+
+  2026-11-30：主键改为「原文 / 双语 / 译文」三档胶囊（对标 PaperRead 的下拉切换）。
+  三档只是同一个 bilingual 能力的三种显示方式，▾ 菜单保持原样不动。
+  选中档由父组件按 bilingual + bilingualShowSource 派生，本组件不持有第二份真源。
 -->
 <script lang="ts">
   import { onDestroy } from "svelte";
@@ -28,6 +32,9 @@
   export let onToggleBilingual: () => void = () => {};
   export let onPretranslate: () => void = () => {};
   export let onOpenSettings: () => void = () => {};
+  /** 当前显示档位：原文 / 双语 / 译文（由父组件派生，勿在此另存一份） */
+  export let bilingualView: "source" | "both" | "target" = "both";
+  export let onSelectBilingualView: (mode: "source" | "both" | "target") => void = () => {};
 
   let wrapEl: HTMLDivElement;
   let menuOpen = false;
@@ -43,6 +50,12 @@
   function pick(fn: () => void): void {
     menuOpen = false;
     fn();
+  }
+
+  /** 三档切换：点击任一档先收菜单，再交给父组件写状态 */
+  function pickView(mode: "source" | "both" | "target"): void {
+    menuOpen = false;
+    onSelectBilingualView(mode);
   }
 
   /** 点击外部收起。只挂 window 一层，菜单关闭时立刻 return，零额外开销。 */
@@ -69,18 +82,29 @@
 </script>
 
 <div class="rb-wrap" bind:this={wrapEl}>
-  <button
-    class="reader-btn reader-bilingual-btn reader-chrome-text"
-    class:reader-btn-active={bilingualOn}
-    class:reader-btn-busy={bilingualActive}
-    title={totalTokens != null
-      ? `${t("双语对照 · AI Token")}: ${totalTokens}（${t("输入")} ${promptTokens} + ${t("输出")} ${completionTokens}）`
-      : t("双语对照：在每段正文后注入译文（AI 翻译）")}
-    on:click={() => {
-      menuOpen = false;
-      onToggleBilingual();
-    }}
-  ><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.translate}</svg><span class="rb-label">{t("双语")}{bilingualActive ? ` ${bilingualDone}/${bilingualTotal}` : ""}{totalTokens != null && !bilingualActive ? ` · ${totalTokens}T` : ""}</span></button>
+  <!-- 三档胶囊：选中档由父组件派生；样式在 reader-controls.less 的全局表 -->
+  <div class="rb-seg" role="group" aria-label={t("正文显示")}>
+    <button
+      class:on={bilingualView === "source"}
+      title={t("只看原文，不注入译文")}
+      aria-pressed={bilingualView === "source"}
+      on:click={() => pickView("source")}
+    >{t("原文")}</button>
+    <button
+      class:on={bilingualView === "both"}
+      title={totalTokens != null
+        ? `${t("双语对照 · AI Token")}: ${totalTokens}（${t("输入")} ${promptTokens} + ${t("输出")} ${completionTokens}）`
+        : t("原文下注入译文，逐段对照")}
+      aria-pressed={bilingualView === "both"}
+      on:click={() => pickView("both")}
+    >{t("双语")}</button>
+    <button
+      class:on={bilingualView === "target"}
+      title={t("隐藏原文，只读译文")}
+      aria-pressed={bilingualView === "target"}
+      on:click={() => pickView("target")}
+    >{t("译文")}</button>
+  </div>
   <button
     class="reader-btn rb-caret"
     class:rb-caret-open={menuOpen}
@@ -92,6 +116,11 @@
 
   {#if menuOpen}
     <div class="rb-menu" role="menu" aria-label={t("双语")}>
+      {#if bilingualActive || totalTokens != null}
+        <div class="rb-stat" aria-live="polite">
+          {bilingualActive ? t("正在翻译") + ` ${bilingualDone}/${bilingualTotal}` : ""}{bilingualActive && totalTokens != null ? " · " : ""}{totalTokens != null ? `${totalTokens}T` : ""}
+        </div>
+      {/if}
       <button class="rb-item" role="menuitem" on:click={() => pick(onPretranslate)}>
         <svg class="rb-item-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.sparkles}</svg>
         <span class="rb-item-body">
@@ -129,13 +158,12 @@
     flex: none;
   }
 
-  /* 主键与 ▾ 共用一颗胶囊的观感：▾ 用负外边距贴住主键右侧，
-     悬停时只亮 ▾ 自己的区域，避免整颗胶囊看起来有两个热区。 */
+  /* ▾ 贴住三档胶囊右侧；选中非「原文」档时染绿，沿用旧的开启态语义。 */
   .rb-caret {
     width: 18px;
     height: 34px;
     padding: 0;
-    margin-left: -6px;
+    margin-left: 2px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -152,9 +180,17 @@
     opacity: 1;
     background: var(--b3-list-hover, rgba(0, 0, 0, 0.06));
   }
-  .reader-bilingual-btn.reader-btn-active + .rb-caret {
+  .rb-seg:has(button.on:not(:first-child)) + .rb-caret {
     color: #2f9e44;
     opacity: 0.9;
+  }
+
+  .rb-stat {
+    padding: 4px 9px 5px;
+    font-size: 11px;
+    line-height: 1.3;
+    opacity: 0.62;
+    white-space: nowrap;
   }
 
   .rb-menu {
@@ -249,7 +285,7 @@
     .rb-caret {
       width: 30px;
       height: 40px;
-      margin-left: 0;
+      margin-left: 2px;
     }
     .rb-caret .reader-ic {
       width: 16px;
@@ -266,7 +302,7 @@
     .rb-caret {
       width: 16px;
       height: 24px;
-      margin-left: -5px;
+      margin-left: 2px;
       border-radius: 7px;
     }
     .rb-caret .reader-ic {

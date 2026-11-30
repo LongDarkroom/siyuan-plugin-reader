@@ -643,6 +643,17 @@ import { getLogger } from "../core/logger.ts";
   }
   // 2026-08-27 重设计：双语对照状态与注入句柄
   let bilingualOn = false;
+  /**
+   * 2026-11-30 三档显示态（原文 / 双语 / 译文），由既有两个字段派生，不新增设置项：
+   *   bilingual=false            → source（不注入译文）
+   *   bilingual=true, showSource=true  → both
+   *   bilingual=true, showSource=false → target（CSS 隐藏原文段）
+   * 设置面板里的「显示原文」开关与本派生值天然同步，无需双写。
+   */
+  type BilingualView = "source" | "both" | "target";
+  $: bilingualView = (bilingualOn
+    ? (settings.bilingualShowSource === false ? "target" : "both")
+    : "source") as BilingualView;
   let bilingualHandle: BilingualHandle | null = null;
   /** 2026-08-31：已隐藏译文段落的指纹集合（segHash），按本书维护，关闭/重开双语后保持隐藏 */
   let bilingualHidden = new Set<string>();
@@ -2582,7 +2593,7 @@ import { getLogger } from "../core/logger.ts";
     // 注入 iframe 的 body padding 会被其内联样式覆盖（旧「点击没反应」的真根因），
     // 换算见 paginator.js #beforeRender 的 reword 段；随后 forceRelayout 重排生效。
     if (view?.renderer?.style) {
-      const pct = Math.min(100, Math.max(50, eff.layout.widthPct ?? 80));
+      const pct = Math.min(100, Math.max(50, eff.layout.widthPct ?? 75));
       /* ============================================================
        * 页宽模式（2026-10-08 语义修正，对标 Readest `getMaxInlineSize`）
        * ------------------------------------------------------------
@@ -13665,6 +13676,34 @@ import { getLogger } from "../core/logger.ts";
     }
   }
 
+  /**
+   * 2026-11-30 三档切换：原文 / 双语 / 译文。
+   *
+   * 「双语 ↔ 译文」只写 bilingualShowSource —— settingsStore 订阅回调会调 applyStyles()
+   * 重刷隐藏原文的 CSS，不触碰译文节点、不重新翻译，切换是秒级的。
+   * 「原文 ↔ 双语」必须走 enable/disableBilingual（注入 / 移除节点）。
+   * 从未开启态切到译文/双语时复用 toggleBilingual 的前置检查（英文书门槛 + 引擎配置），
+   * 避免绕过检查直接写 true 导致中文书白译、或没配引擎时空转。
+   */
+  function selectBilingualView(mode: BilingualView): void {
+    if (mode === "source") {
+      if (bilingualOn) {
+        disableBilingual();
+        settingsStore.update({ bilingual: false });
+      }
+      return;
+    }
+    const wantShowSource = mode === "both";
+    if (bilingualOn) {
+      settingsStore.update({ bilingualShowSource: wantShowSource });
+      return;
+    }
+    // 尚未开启：先跑既有前置检查；只有真的开启了才落盘显示档位。
+    void toggleBilingual().then(() => {
+      if (bilingualOn) settingsStore.update({ bilingualShowSource: wantShowSource });
+    });
+  }
+
   /** 关闭双语（移除全部注入节点） */
   function disableBilingual(): void {
     // 2026-08-28 修复：先把 UI 状态置回 false，再调 handle。
@@ -15385,6 +15424,8 @@ import { getLogger } from "../core/logger.ts";
             completionTokens={bilingualTokenUsage?.completionTokens ?? null}
             totalTokens={bilingualTokenUsage?.totalTokens ?? null}
             onToggleBilingual={toggleBilingual}
+            bilingualView={bilingualView}
+            onSelectBilingualView={selectBilingualView}
             onPretranslate={() => void openPretranslate()}
             onOpenSettings={openBilingualSettingsPanel}
           />

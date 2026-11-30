@@ -64,6 +64,61 @@
   color: #2f9e44;
 }
 
+/* ---------- 图书界面：三档显示切换（原文 / 双语 / 译文）----------
+ * 2026-11-30：对标 PaperRead 的胶囊 segmented control。
+ * 凹槽必须比工具栏底色明显深一档（原型里用 --b3-theme-background-light，
+ * 实测与工具栏几乎同色看不出边界），再补一圈 inset 阴影做「凹陷」感；
+ * 选中项白色凸起靠阴影 + 细边表达，不抢旁边 AI 键的视觉。
+ * 全局表原因：DOM 在 BookToolbar 子组件内，ReaderView 的 scoped 样式命中不到。
+ * 动效一律走 --reword-dur-* / --reword-ease；禁止宽度 @media（档位随容器） 。
+ */
+.rb-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 34px;
+  padding: 3px;
+  box-sizing: border-box;
+  border-radius: var(--reword-radius-pill);
+  background: var(--reword-seg-groove, rgba(15, 23, 42, 0.13));
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+.rb-seg button {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--reword-radius-pill);
+  background: transparent;
+  color: var(--b3-theme-on-background, #333);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0.88;
+  transition: background var(--reword-dur-fast) var(--reword-ease),
+              box-shadow var(--reword-dur-fast) var(--reword-ease),
+              color var(--reword-dur-fast) var(--reword-ease),
+              opacity var(--reword-dur-fast) var(--reword-ease);
+}
+.rb-seg button:hover {
+  opacity: 1;
+}
+.rb-seg button.on {
+  background: var(--reword-seg-pill, var(--b3-theme-surface, #fff));
+  color: var(--b3-theme-on-background, #333);
+  box-shadow: var(--reword-elev-2, 0 1px 3px rgba(0, 0, 0, 0.16)),
+              inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+  font-weight: 600;
+  opacity: 1;
+}
+/* 触屏：点按目标放大（pointer 媒体查询不算宽度档，允许） */
+@media (pointer: coarse) {
+  .rb-seg { height: 40px; }
+  .rb-seg button { height: 34px; padding: 0 12px; font-size: 12.5px; }
+}
+
 /*
  * 文字型栏内按钮（2026-11-06 统一图标改造配套）。
  * 图标键是 34×34 方框；文字键若沿用 `.reader-btn` 的 6px 8px 内边距，

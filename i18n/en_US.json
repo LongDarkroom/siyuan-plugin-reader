@@ -3426,5 +3426,13 @@
   "已启用模型": "Enabled models",
   "手动添加": "Add manually",
   "输入模型 ID": "Enter model ID",
-  "还没有模型，先拉取或手动添加。": "No models yet. Fetch or add one manually."
+  "还没有模型，先拉取或手动添加。": "No models yet. Fetch or add one manually.",
+  "原文": "Source",
+  "译文": "Translation",
+  "正文显示": "Text display",
+  "只看原文，不注入译文": "Source only, no translation injected",
+  "原文下注入译文，逐段对照": "Translation injected below each paragraph",
+  "隐藏原文，只读译文": "Hide source, read translation only",
+  "正在翻译": "Translating",
+  "双击输入数值": "Double-click the value to type an exact number (ignores ± step)"
 }

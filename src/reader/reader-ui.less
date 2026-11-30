@@ -41,6 +41,12 @@
   --reword-dur-slow: 250ms;
   --reword-ease: cubic-bezier(0.22, 1, 0.36, 1);
 
+  /* 顶栏三档胶囊（2026-11-30，对标 PaperRead 的原文/双语/译文切换）
+     凹槽必须与工具栏底色拉开明度：--b3-theme-background-light 与工具栏底色
+     几乎同色（实测浅色主题下看不出凹槽），因此改用带主题的半透明压暗/提亮。 */
+  --reword-seg-groove: rgba(15, 23, 42, 0.13);
+  --reword-seg-pill: var(--b3-theme-surface, #fff);
+
   /* 毛玻璃 · 深色浮层（划词工具栏 / 批注弹窗 / 脚注气泡） */
   --reword-glass-bg: rgba(38, 38, 40, 0.72);
   --reword-glass-bg-fallback: rgba(32, 32, 34, 0.94);
@@ -83,6 +89,14 @@
      不会越过思源原生 UI；imgv 是全屏模态，保持在其下。 */
   --rz-tip: 30;
   --rz-imgv: 60;
+}
+
+/* 深色主题：凹槽压得更深，保证「凹槽暗 / 选中亮」的层级在两种主题下都成立。
+   与 bookshelf-tokens.less 用同一组三个钩子，兼容 data-theme-mode 与挂类两种版本。 */
+:root[data-theme-mode="dark"],
+html.theme--dark,
+body.theme--dark {
+  --reword-seg-groove: rgba(0, 0, 0, 0.34);
 }
 
 /* 毛玻璃基类：所有浮层共用，保证质感一致 */
