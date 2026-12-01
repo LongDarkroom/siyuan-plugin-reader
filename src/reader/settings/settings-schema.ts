@@ -21,7 +21,6 @@ import {
   READER_FONT_SIZE_MAX,
   READER_FONT_WEIGHT_MIN,
   READER_FONT_WEIGHT_MAX,
-  THEME_PRESETS,
   LAYOUT_PRESETS,
   LAYOUT_PRESET_KEYS,
   detectLayoutPreset,
@@ -34,8 +33,9 @@ import {
   sansSerifFontOptions,
   monospaceFontOptions,
   cjkFontOptions,
+  estimateCharsPerLine,
 } from "../reader-settings.ts";
-import type { ReaderTheme, ReaderFontMode, ReaderDefaultFontFamily } from "../reader-settings.ts";
+import type { ReaderFontMode, ReaderDefaultFontFamily } from "../reader-settings.ts";
 import { TARGET_LANG_OPTIONS } from "../bilingual-langs.ts";
 
 
@@ -51,7 +51,6 @@ export type Ctrl =
   | "select" // 下拉
   | "color" // 取色器
   | "colorRow" // 取色器 + 快速色块
-  | "swatches" // 色板宫格（主题）
   | "segmented" // 分段按钮（二选一/多选一）
   | "presetCards" // 整宽预设卡（标题 + 指标副标，三档并列）
   | "chips" // 胶囊标签（多值单选，比 segmented 更宽松、可换行）
@@ -97,9 +96,16 @@ export interface RowDef {
   unit?: string;
   /**
    * 下拉 / 分段 / 预设卡选项。
-   * `meta` 仅 presetCards 用：卡片第二行的指标副标（如「页宽 80% · 行距 1.7」）。
+   * `meta` 仅 presetCards 用：卡片第二行的指标副标（如「约 41 字/行 · 行距 1.7」）。
+   *
+   * 2026-12-01：允许函数形式 `(settings, extra) => Option[]`。
+   *   预设卡副标要按**当前窗口宽度**现算每行字数，静态数组给不出这个数。
+   *   schema 仍是纯声明（不持有状态），只是把「算」推迟到渲染那一刻；
+   *   RowControl 的 `$: rawOptions` 会随 settings / extra 变化自动重算。
    */
-  options?: { value: string | number; label: string; bg?: string; fg?: string; meta?: string }[];
+  options?:
+    | { value: string | number; label: string; meta?: string }[]
+    | ((s: any, extra: any) => { value: string | number; label: string; meta?: string }[]);
   /** 选项来源：静态数组或 Svelte store（字体列表等动态选项） */
   optionsFrom?: readonly string[] | import("svelte/store").Writable<string[]> | import("svelte/store").Writable<{ value: string; label: string }[]>;
   /** 条件显示 */
@@ -615,14 +621,26 @@ export const TABS: TabDef[] = [
             hint: t("一键套用；之后仍可微调"),
             // 选中档由当前设置反查：不再依赖一个永远不存在的 settings 字段
             valueFrom: (s) => detectLayoutPreset(s ?? {}),
-            options: LAYOUT_PRESET_KEYS.map((k) => {
-              const p = LAYOUT_PRESETS[k];
-              return {
-                value: k,
-                label: p.label,
-                meta: t("页宽 {w}% · 行距 {h}", { w: p.widthPct, h: p.lineHeight.toFixed(1) }),
-              };
-            }),
+            // 副标按**当前窗口宽度**现算「每行字数」——「75%」对用户没有意义，
+            // 「41 字/行」才有。extra.containerWidthPx 由 ReaderView 在打开面板时量。
+            // 量不到（面板在书打开前就打开、或宿主尚未布局）时回退到旧的页宽文案。
+            options: (s: any, extra: any) =>
+              LAYOUT_PRESET_KEYS.map((k) => {
+                const p = LAYOUT_PRESETS[k];
+                const n = estimateCharsPerLine(
+                  p.widthPct,
+                  extra?.containerWidthPx ?? 0,
+                  s?.fontSize ?? 0,
+                );
+                return {
+                  value: k,
+                  label: p.label,
+                  meta:
+                    n > 0
+                      ? t("约 {n} 字/行 · 行距 {h}", { n, h: p.lineHeight.toFixed(1) })
+                      : t("页宽 {w}% · 行距 {h}", { w: p.widthPct, h: p.lineHeight.toFixed(1) }),
+                };
+              }),
             // PDF 是固定版式，排版设置不生效（fixed-layout 不接 setStyles）——
             // 显示一排点了没反应的预设比不显示更糟。
             showIf: (_s, extra) => extra?.readerMode !== "pdf" && _s.autoTypography !== true,
@@ -838,56 +856,15 @@ export const TABS: TabDef[] = [
             path: "themeMode",
             label: t("主题模式"),
             ctrl: "segmented",
-            // 2026-10-08 hint 补充：选了 night/dark/gold 这三档深色配色时，
-            // 实际呈现恒为深色（执行层 isDark || legacyDark），
-            // 此时切「亮」不会有任何视觉变化 —— hint 必须说明，否则用户以为开关坏了。
-            hint: t("深色配色下恒为深色"),
+            // 2026-12-01 配色固定为「跟随思源」后，这一行是颜色维度唯一可控的档：
+            // 它决定「跟随到的宿主色」要不要适配成深色，不再牵动配色（配色恒为 follow）。
+            hint: t("深浅作用于跟随到的颜色"),
             options: [
               { value: "auto", label: t("跟随") },
               { value: "light", label: t("亮") },
               { value: "dark", label: t("暗") },
             ],
           },
-        ],
-      },
-      {
-        title: t("主题颜色"),
-        rows: [
-          {
-            path: "theme",
-            label: t("配色"),
-            ctrl: "swatches",
-            // 2026-10-07 对齐 Readest 色板：每格用该档**真实 bg/fg** 上色，
-            // 让用户「看见颜色」而不是只读文字名。
-            // 顺序「默认 → 亮色系 → 暗色系 → 自定义」。
-            //
-            // ⚠️ 移除了原先的首格「跟随」：它此前与上方的「主题模式·跟随」语义重叠，
-            //   且实现上会让 theme 变成 "auto" → themeOf() 直接返回思源配色，
-            //   **等于把用户选的配色顶掉**。用户点上方「跟随」时反馈「配色也变了」，
-            //   就是这条路径造成的。「跟随」现在只由 themeMode 表达。
-            options: [
-              ...(["light", "almond", "autumn", "green", "blue"] as const)
-                .map((k) => ({ value: k, label: THEME_PRESETS[k].label, bg: THEME_PRESETS[k].bg, fg: THEME_PRESETS[k].fg })),
-              ...(["night", "dark", "gold"] as const)
-                .map((k) => ({ value: k, label: THEME_PRESETS[k].label, bg: THEME_PRESETS[k].bg, fg: THEME_PRESETS[k].fg })),
-              // 自定义档：底色取用户当前设置（未取色时回退白底黑字）
-              {
-                value: "custom",
-                label: THEME_PRESETS.custom.label,
-                // 运行时由 RowControl 用 settings.customBg 覆盖；这里给静态兜底
-                bg: undefined,
-                fg: undefined,
-              },
-            ],
-          },
-        ],
-      },
-      {
-        title: t("自定义"),
-        rows: [
-          { path: "customFg", label: t("文字色"), ctrl: "color", showIf: (s) => s.theme === "custom" },
-          { path: "customBg", label: t("背景色"), ctrl: "color", showIf: (s) => s.theme === "custom" },
-          { path: "customBgImage", label: t("背景图（URL）"), ctrl: "entry", showIf: (s) => s.theme === "custom" },
         ],
       },
       {

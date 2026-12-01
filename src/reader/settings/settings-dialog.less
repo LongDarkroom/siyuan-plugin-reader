@@ -867,75 +867,6 @@ body.theme--dark :is(.rwd-panel, .cloud-panel) {
 }
 .rw-quick-colors button.on { border-color: var(--b3-theme-on-background, #fff); }
 
-/* ---- 色板宫格（3 列 × N 行，对齐 Readest 主题页） ----
- * 2026-10-07 重做：此前每格都用同一个 --rw-sw-bg 底色，9 个色块看起来一模一样，
- * 用户只能靠读文字名猜颜色。现在每格用该档**真实的 bg/fg** 上色（RowControl 注入
- * --sw-bg / --sw-fg），一眼就能看出「杏仁黄是黄的、赤金是深金的」。
- * 规格对齐 Readest：3 列、格高 64px、Aa 居中、名称在 Aa 下方、选中态用主色描边。 */
-.rw-swatches {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
-  width: 100%;
-}
-/* 超过 9 个（未来扩容）时改 4 列，保持格子不过宽 */
-.rw-swatches.cols-4 { grid-template-columns: repeat(4, 1fr); }
-
-.rw-swatches button {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-height: 64px;
-  padding: 10px 6px;
-  border-radius: 9px;
-  cursor: pointer;
-  border: 2px solid transparent;
-  /* 真实配色：优先 --sw-bg（RowControl 按主题档注入），无值时回退中性底 */
-  background: var(--sw-bg, rgba(255, 255, 255, 0.05));
-  color: var(--sw-fg, #e8e8ea);
-  transition: border-color 0.12s ease, transform 0.12s ease;
-  font-family: inherit;
-  overflow: hidden;
-}
-.rw-swatches button:hover { transform: translateY(-1px); }
-/* 选中态：主色描边 + 右上角圆点（Readest 的做法） */
-.rw-swatches button.on {
-  border-color: var(--b3-theme-primary, #5b7cfa);
-}
-.rw-swatches button.on::after {
-  content: "";
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--b3-theme-primary, #5b7cfa);
-}
-/* 自定义档：虚线描边提示「可自定义」 */
-.rw-swatches button.custom { border: 1px dashed var(--b3-border-color, rgba(255, 255, 255, 0.24)); }
-.rw-swatches button.custom.on { border-style: solid; }
-
-/* Aa 预览字：用该档的前景色，字号大一点才像「配色预览」 */
-.rw-swatch-aa {
-  font-size: 19px;
-  font-weight: 500;
-  line-height: 1.1;
-  letter-spacing: 0.3px;
-}
-/* 名称：跟随该档前景色稍降透明度，保证深色格上也可读 */
-.rw-swatch-label {
-  font-size: 11px;
-  opacity: 0.72;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* ---- 输入框 ---- */
 .rw-entry { display: inline-flex; align-items: center; gap: 6px; }
 .rw-entry input[type="text"] {
@@ -1369,7 +1300,6 @@ body.re-w720 {
   .rwd-tab-ic { width: 15px; height: 15px; }
   .rwd-rail-foot { display: none; }
   .rwd-head { padding: 0 10px 0 16px; }
-  .rw-swatches { grid-template-columns: repeat(2, 1fr); }
 }
 
 /* ===================== 词典管理（二级页内容） ===================== */

@@ -9,21 +9,33 @@
  *
  * 引用式导入只记 `{ kind, uri }`：书还在原处，书架只持有指针。
  *
- * 支持的三类引用（都做过可达性验证）：
+ * 支持的四类引用（都做过可达性验证）：
  *  - `asset`：思源资源，`assets/xxx.epub` → `GET /assets/xxx.epub`（支持 Range，实测 206）
  *  - `http` ：`http(s)://…` 直链（需服务端允许跨域或同源；不支持时回落代理）
  *  - `path` ：工作区内路径 `/data/…`。落在 `/data/public/` 的走 `/public/…`（支持 Range）；
- *             其他位置只能经内核 `getFile` 整本读（内核不允许读工作区外的绝对路径，
- *             所以**桌面本地任意路径无法引用**，这点在 UI 文案里要说清）。
+ *             其他位置只能经内核 `getFile` 整本读（内核不允许读工作区外的绝对路径）
+ *  - `local`：本机绝对路径（2026-12-01）。**桌面端**经 Node fs 读，移动端读不到；
+ *             由「链接导入」从文件选择器直接取得，用户不必再手打路径
  *
  * 本模块只做纯解析/映射，不碰网络与存储，便于 Node 直接单测。
  */
 
-export type BookRefKind = "asset" | "http" | "path";
+/**
+ * 2026-12-01：新增 `local` —— 本机绝对路径。
+ *
+ * 为什么加：原来只认 `assets/` 与 `/data/` 两种工作区内路径，普通用户
+ * 根本不知道该填什么（`assets/` 下没有 `books/`，插件书库又在 `public/`）。
+ * 现在「链接导入」直接从文件选择器拿绝对路径，桌面端经 Node fs 读
+ * （移动端无 fs，UI 侧会禁用该入口）。
+ */
+export type BookRefKind = "asset" | "http" | "path" | "local";
 
 export interface BookRef {
   kind: BookRefKind;
-  /** asset: 相对 data/assets 的路径；http: 完整 URL；path: 以 /data/ 开头的路径 */
+  /**
+   * asset: 相对 data/assets 的路径；http: 完整 URL；path: 以 /data/ 开头的工作区路径；
+   * local: 本机绝对路径（`/Users/…`、`C:\…`），只有桌面端读得到
+   */
   uri: string;
 }
 
@@ -34,12 +46,31 @@ function stripQuotes(s: string): string {
   return s.trim().replace(/^[`'"]+|[`'"]+$/g, "").trim();
 }
 
+/** `file:///Users/me/a.epub` / `file://localhost/Users/...` → 本机绝对路径 */
+function decodeFileUrl(raw: string): string {
+  let p = raw.replace(/^file:\/\//i, "");
+  // file://localhost/... 的 host 段是 localhost；UNC（file:////server/share）保留前导斜杠
+  p = p.replace(/^localhost(?=\/)/i, "");
+  try {
+    p = decodeURIComponent(p);
+  } catch {
+    /* 保留原样，交给上层报「读不到」 */
+  }
+  return p;
+}
+
 /** 把用户输入解析成引用；无法识别返回 null（UI 据此报错，不猜） */
 export function parseBookRef(input: string): BookRef | null {
   const raw = stripQuotes(String(input || ""));
   if (!raw) return null;
 
   if (/^https?:\/\//i.test(raw)) return { kind: "http", uri: raw };
+
+  // file:// 协议：桌面端直接当本机路径读
+  if (/^file:\/\//i.test(raw)) {
+    const p = decodeFileUrl(raw);
+    return p ? { kind: "local", uri: p } : null;
+  }
 
   // asset://xxx / /assets/xxx / assets/xxx
   const asset = raw
@@ -54,12 +85,19 @@ export function parseBookRef(input: string): BookRef | null {
   if (/^\/?data\//i.test(raw)) {
     return { kind: "path", uri: "/" + raw.replace(/^\/+/, "") };
   }
+
+  // 本机绝对路径：POSIX `/Users/…`、Windows `C:\…` / `C:/…`、UNC `\\server\share\…`
+  if (/^\//.test(raw) || /^[a-zA-Z]:[\\/]/.test(raw) || /^\\\\/.test(raw)) {
+    return { kind: "local", uri: raw };
+  }
   return null;
 }
 
-/** 引用 → 可直接 fetch 的 URL；返回 null 表示必须走内核 getFile（整本读） */
+/** 引用 → 可直接 fetch 的 URL；返回 null 表示必须走本地读（fs / 内核 getFile） */
 export function bookRefUrl(ref: BookRef): string | null {
   if (ref.kind === "http") return ref.uri;
+  // 本机绝对路径不属于任何 URL 空间，只能经 Node fs 读
+  if (ref.kind === "local") return null;
   const encodePath = (p: string) => p.split("/").map(encodeURIComponent).join("/");
   if (ref.kind === "asset") return "/assets/" + encodePath(ref.uri);
   // /data/public/... 是思源的静态目录，可直接当 URL 用（支持 Range）
@@ -70,7 +108,8 @@ export function bookRefUrl(ref: BookRef): string | null {
 /** 引用指向的文件名（含扩展名，用于类型判定与标题兜底） */
 export function bookRefName(ref: BookRef): string {
   const noQuery = ref.uri.split("#")[0].split("?")[0];
-  const seg = noQuery.split("/").filter(Boolean).pop() || "";
+  // Windows 路径用反斜杠，两种分隔符都要切（否则 C:\books\a.epub 会整串当文件名）
+  const seg = noQuery.split(/[\\/]/).filter(Boolean).pop() || "";
   try {
     return decodeURIComponent(seg);
   } catch {
@@ -93,7 +132,13 @@ export function refSupportsRange(ref: BookRef): boolean {
   return bookRefUrl(ref) !== null;
 }
 
+/** 引用是否指向本机文件（只有桌面端 Node fs 读得到，移动端一律 null） */
+export function isLocalRef(ref: BookRef): boolean {
+  return ref.kind === "local";
+}
+
 /** 同一引用的稳定键：用于判重 */
 export function bookRefKey(ref: BookRef): string {
-  return `${ref.kind}:${ref.uri}`;
+  // 大小写不敏感的文件系统（macOS APFS 默认 / Windows）下同一条路径别建成两本
+  return ref.kind === "local" ? `${ref.kind}:${ref.uri.toLowerCase()}` : `${ref.kind}:${ref.uri}`;
 }

@@ -164,8 +164,11 @@ export interface BookMeta {
    * 缺省 = 老数据（书库副本，见 `path`）。
    */
   src?: {
-    kind: "asset" | "http" | "path";
-    /** asset: 相对 data/assets；http: 完整 URL；path: /data/ 开头的工作区路径 */
+    kind: "asset" | "http" | "path" | "local";
+    /**
+     * asset: 相对 data/assets；http: 完整 URL；path: /data/ 开头的工作区路径；
+     * local: 本机绝对路径（桌面端 fs 读；移动端读不到，会标「已丢失」）
+     */
     uri: string;
   };
   /** 封面图路径（EPUB 提取；TXT/MD 无） */

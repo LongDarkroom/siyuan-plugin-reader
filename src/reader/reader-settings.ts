@@ -2,6 +2,8 @@ import { logSwallow } from "../core/safe.ts";
 import { t } from "../i18n/index.ts";
 // 2026-11-13 内置中文字体：中文字体槽 / 下拉候选都要引用它们的 CSS 族名
 import { BUILTIN_SANS, BUILTIN_SERIF, CJK_AUTO } from "./builtin-fonts.ts";
+// 2026-12-01 配色扩到 9 套：键名真源在 neo-palette（与 Neo 的 neo-palette-* 逐字一致）
+import { NEO_PALETTE_KEYS, getLiveNeoPalette, type NeoPaletteKey } from "./neo-palette.ts";
 
 /** 阅读设置全局单例（供非 Svelte 模块如 graph.ts / index.ts 读取绑定文档 ID） */
 let _globalSettingsStore: any = null;
@@ -24,7 +26,7 @@ export function getGlobalSettingsStore(): ReaderSettingsStore | null {
 import { writable, type Writable } from "svelte/store";
 
 /**
- * 主题**配色**（2026-10-07 从ReaderTheme 拆出）。
+ * 主题**配色**（2026-10-07 从 ReaderTheme 拆出）。
  *
  * 只管颜色，**不管明暗**。明暗由 `ReaderThemeMode` 独立控制。
  *
@@ -35,20 +37,47 @@ import { writable, type Writable } from "svelte/store";
  * 于是「主题模式」只能靠改写 `theme` 来表达（选暗 → theme 改成 "dark"），
  * **配色被连带改掉**。这不是逻辑写错，是字段设计不足以承载两个维度。
  *
- * 注意：`light` 这一档是「白底黑字」，语义上既是配色也是「无彩色相」，
- * 保留它在配色列表里（用户可能想要「强制纯白，不要任何色相」）。
- * 它的明暗由 themeMode 决定，与其它配色同等对待。
+ * ## 2026-12-01 配色固定为「跟随思源」
+ * 用户要求「主题颜色固定跟随思源笔记主题，把这个设置项去掉」。所以：
+ *   · 生效值恒为 `follow` —— 实时取宿主 `--b3-theme-*`，任何主题（含 Neo）通用；
+ *     `_mergeDefaults()` 每次加载都无条件归位，设置面板与配色浮层都不再提供入口。
+ *   · 类型里仍保留 Neo 的 9 个键名，`THEME_PRESETS` 也留着那 9 档数据表：
+ *     存档里可能有它们的旧值，且若日后要恢复「挑配色」不必重新抄表。
+ *
+ * 明暗仍然是独立维度（`ReaderThemeMode`）：跟随的是宿主的**颜色**，
+ * 「深色模式」可以把跟随到的颜色适配成深色，这一档用户照样能选。
  */
-export type ReaderTheme =
-  | "light"
-  | "almond"
-  | "autumn"
-  | "green"
-  | "blue"
-  | "night"
-  | "dark"
-  | "gold"
-  | "custom";
+export type ReaderTheme = "follow" | NeoPaletteKey;
+
+/** 一套配色：亮色为准，深色档可选（有则直取，无则按明暗算法派生） */
+export interface ThemePreset {
+  label: string;
+  bg: string;
+  fg: string;
+  fg2: string;
+  /**
+   * 界面层令牌的真实值（2026-12-01）。
+   *
+   * 书页只要 bg/fg/fg2 三个值，但工具栏/抽屉/弹层写的是宿主令牌
+   * （`--b3-theme-surface` / `--b3-border-color`…）。装了 Neo 时这些值可以
+   * **从 Neo 的配色表里原样读出来**（见 `neo-palette.ts`），比按 bg/fg 混色
+   * 更贴近设计者本意；没装 Neo 就留空，由 `chromeTokensOf()` 混出来。
+   */
+  chrome?: Partial<import("./reader-style.ts").ChromeTokens>;
+  /**
+   * 原生深色档。
+   *
+   * 有值时深色模式**直接取这组**，不再交给 `adaptPresetToMode` 压暗 ——
+   * 算法只保得住色相，调出来的灰调不如设计者亲手调过的深色档。
+   * `follow` 没有这一项：它的颜色来自宿主，明暗由宿主自己给。
+   */
+  dark?: {
+    bg: string;
+    fg: string;
+    fg2: string;
+    chrome?: Partial<import("./reader-style.ts").ChromeTokens>;
+  };
+}
 
 /**
  * 主题**明暗模式**（2026-10-07 新增）。
@@ -309,11 +338,6 @@ export interface ReaderSettings {
   invertImagesInDark: boolean;
   /** 覆盖书籍自带配色（2026-10-06 补齐，夜间/亮色下白底黑字刺眼时用） */
   overrideBookColor: boolean;
-  /** 自定义主题文字色/背景色（theme=custom 时生效） */
-  customFg?: string;
-  customBg?: string;
-  /** 自定义背景图 URL（theme=custom 时生效，2026-08-27 晚 P2.3） */
-  customBgImage?: string;
   /** @deprecated 2026-09-29 设置整合：三档行宽 UI 已删（与「页宽模式」重叠）。字段保留兼容旧档，
    *  运行时不再消费（buildStyles 恒用 LINE_WIDTH_PRESETS.normal）。 */
   lineWidth: ReaderLineWidth;
@@ -662,15 +686,13 @@ export const READER_DEFAULT_SETTINGS: ReaderSettings = {
   // 避免书籍里的小字被整体放大到跟正文一样大。缺省取正文字号 −2，下限 10。
   minFontSize: 15,
   lineHeight: 1.7,
-  theme: "light", // 配色档：2026-10-07 从「跟随思源」改为「默认白底」——明暗已由 themeMode 承担
+  // 2026-12-01：默认档从「白底」改为「跟随主题」。
+  // 理由：绝大多数用户希望书页与思源界面同色（Neo 用户尤其明显），
+  // 而旧默认（白底 + 隐式跟随）其实一直在跟 —— 只是没有入口、也回不去。
+  theme: "follow",
   // 2026-10-07：明暗模式独立成字段。默认 auto = 跟随思源/系统，
   // 这是绝大多数用户想要的行为（跟宿主走），且**不影响配色**。
   themeMode: "auto",
-  // 2026-10-06 设置弹窗：custom* 原为可选字段且默认值缺失 → 取色器读到 undefined 会
-  // 渲染成空白。给兜底值（选 theme=custom 时才生效，故不影响其它主题）。
-  customFg: "#222222",
-  customBg: "#ffffff",
-  customBgImage: "",
   lineWidth: "normal",
   flow: "paginated",
   // 2026-10-09：turnStyle / turnAnimated 字段已随 UI 一并删除，
@@ -811,7 +833,12 @@ export const READER_DEFAULT_SETTINGS: ReaderSettings = {
     marginBottomPx: 44,
     marginLeftPx: 16,
     marginRightPx: 16,
-    widthPct: 75,
+    // 2026-12-01：出厂页宽 75 → **80**，与「标准」预设重新对齐。
+    //   上一版（v0.11.9）为让所有人耳目一新，把出厂 + 存量都强制成 75；
+    //   这一版把三档重新划成 95 / 80 / 75，标准档回到 80。
+    //   ⚠️ 存量档**不再二次强制迁移**：已落在 75 的用户就是「宽松」档，
+    //   那是合法档位而不是脏数据，再去改一次等于推翻用户刚适应的比例。
+    widthPct: 80,
     widthMode: "pct",
     fixedWidthPx: 720,
     columnGapPx: 16,
@@ -1496,18 +1523,150 @@ export const PROGRESS_STYLE_PRESETS: Record<ReaderProgressStyle, { label: string
   percent: { label: t("百分比"), hint: t("如 5%") },
 };
 
-/** 8 款预设主题 + 自定义（参考 sireader 色板） */
-export const THEME_PRESETS: Record<ReaderTheme, { label: string; bg: string; fg: string; fg2: string }> = {
-  light: { label: t("默认"), bg: "#ffffff", fg: "#222222", fg2: "#888888" },
-  almond: { label: t("杏仁黄"), bg: "#f5ecdc", fg: "#4a3f2f", fg2: "#8f8370" },
-  autumn: { label: t("秋叶褐"), bg: "#f4e8d8", fg: "#5a4632", fg2: "#97856e" },
-  green: { label: t("青草绿"), bg: "#eef4e8", fg: "#2e4a2e", fg2: "#6d8468" },
-  blue: { label: t("海天蓝"), bg: "#e8f2f8", fg: "#1f3a4d", fg2: "#5f7f92" },
-  night: { label: t("夜间"), bg: "#23262e", fg: "#c8ccd4", fg2: "#7d828c" },
-  dark: { label: t("暗黑"), bg: "#121212", fg: "#d6d6d6", fg2: "#888888" },
-  gold: { label: t("赤金"), bg: "#241c10", fg: "#e6c977", fg2: "#9d8448" },
-  custom: { label: t("自定义"), bg: "#ffffff", fg: "#222222", fg2: "#888888" },
+/* ================= 旧配色档的深色意图判定（一次性迁移用） ================= */
+
+/** `#rrggbb` → HSL（h:0-360, s/l:0-1）；非 6 位 hex 返回 null */
+function hexToHslLite(color: string): { h: number; s: number; l: number } | null {
+  const c = (color || "").trim().replace(/^#/, "");
+  if (!/^[0-9a-fA-F]{6}$/.test(c)) return null;
+  const r = parseInt(c.slice(0, 2), 16) / 255;
+  const g = parseInt(c.slice(2, 4), 16) / 255;
+  const b = parseInt(c.slice(4, 6), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return { h: 0, s: 0, l };
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h: number;
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+  else if (max === g) h = ((b - r) / d + 2) * 60;
+  else h = ((r - g) / d + 4) * 60;
+  return { h, s, l };
+}
+
+/**
+ * 按色相挑最接近的一套内置配色。
+ *
+ * 只用于迁移「用户自定义过颜色」的存量档 —— 与其一律重置成默认，
+ * 不如把他当初的色相留住（米黄 → 旧杂志、绿 → 远行、蓝紫 → 薰衣草）。
+ */
+function hueToPreset(h: number): ReaderTheme {
+  const deg = ((h % 360) + 360) % 360;
+  if (deg >= 60 && deg <= 175) return "voyage";
+  if (deg >= 195 && deg <= 330) return "lavender";
+  return "oldmagazine";
+}
+
+/**
+ * 主题色板：跟随主题 + Neo 九套精选（2026-12-01 由 10 格收敛为 4 格，同日扩到 10 格）。
+ *
+ * 色值取自 Neo 主题同名配色的亮色档；`dark` 是它同名的深色档（**原样**，不是算法压出来的）。
+ * 装了 Neo+ 时运行时色值由探针实时读取（`neo-palette.ts` + `presetSwatch` 的实时缓存），
+ * 这份 hex 只在没装 Neo、或 Neo 改版读不到时兜底。
+ *
+ * fg2（次级文字：页码、作者、注脚）Neo 没有单独给（配色表不定义 `--b3-theme-on-surface`），
+ * 按「bg → fg 混合、直到与底色对比度达标」反解：亮档目标 4.0:1、深档目标 5.0:1。
+ * 比例不能再低：早期统一取 62% 时薰衣草亮档只有 2.8:1，页码会看不清。
+ * 九套 × 两档共 18 组正文对比度 5.2~17.4（过 AA），fg2 对比度 3.5~7.8（均过 3:1）。
+ */
+export const THEME_PRESETS: Record<ReaderTheme, ThemePreset> = {
+  /**
+   * ⚠️ 这里的 bg/fg 只是**静态占位**（设置面板/单测的兜底），
+   * 真实读色在运行时由 `ReaderView.siyuanPaletteOf()` 从宿主取，
+   * 见 reader-settings.ts 顶部 ReaderTheme 的 follow 说明。
+   */
+  follow: { label: t("跟随主题"), bg: "#ffffff", fg: "#222222", fg2: "#888888" },
+  oldmagazine: {
+    label: t("旧杂志"),
+    bg: "#f5f1e8",
+    fg: "#17181c",
+    fg2: "#555555",
+    dark: { bg: "#26241f", fg: "#f5f1e8", fg2: "#bbb8b0" },
+  },
+  lavender: {
+    label: t("薰衣草"),
+    bg: "#faf4ed",
+    fg: "#575279",
+    fg2: "#857f99",
+    dark: { bg: "#151320", fg: "#e0def4", fg2: "#a7a5b9" },
+  },
+  voyage: {
+    label: t("远行"),
+    bg: "#eaf0e2",
+    fg: "#24364a",
+    fg2: "#5b6a75",
+    dark: { bg: "#141e1e", fg: "#d1dcdb", fg2: "#9ca7a6" },
+  },
+  gingko: {
+    label: t("银杏"),
+    bg: "#f7eecb",
+    fg: "#4a2e1f",
+    fg2: "#856f59",
+    dark: { bg: "#17181c", fg: "#e9e2d2", fg2: "#8d8982" },
+  },
+  tundra: {
+    label: t("苔原"),
+    bg: "#f6f3ea",
+    fg: "#3d4a36",
+    fg2: "#717968",
+    dark: { bg: "#292522", fg: "#ece1d7", fg2: "#9c948d" },
+  },
+  oxygen: {
+    label: t("氧"),
+    bg: "#fdf6e3",
+    fg: "#5c6a72",
+    fg2: "#6f7b80",
+    dark: { bg: "#272e33", fg: "#e2dac5", fg2: "#9f9c90" },
+  },
+  opalite: {
+    label: t("蛋白石"),
+    bg: "#f9f7e4",
+    fg: "#336260",
+    fg2: "#5b807a",
+    dark: { bg: "#2d353b", fg: "#ebdcbf", fg2: "#aca593" },
+  },
+  midnight: {
+    label: t("午夜"),
+    bg: "#fafafa",
+    fg: "#383a42",
+    fg2: "#7a7b81",
+    dark: { bg: "#17181c", fg: "#fbfdff", fg2: "#87888b" },
+  },
+  lakeside: {
+    label: t("湖畔"),
+    bg: "#fefbf6",
+    fg: "#27535a",
+    fg2: "#638286",
+    dark: { bg: "#0e0f1d", fg: "#d0ecf7", fg2: "#778693" },
+  },
 };
+
+/**
+ * 一套配色的「预览色」（2026-12-01，设置面板色卡 + 配色浮层共用）。
+ *
+ * 深浅模式必须参与：色卡不能永远画亮档 —— 用户处在深色模式时点「旧杂志」，
+ * 拿到的其实是那张墨褐深色档，色卡却还是米黄，等于预览在骗人。
+ *
+ * 实时优先：装了 Neo+ 时调用方会先批量采样九套并写进 `neo-palette` 的实时缓存，
+ * 此处命中就用**当前 Neo 的真值** —— 否则「色卡是抄表值、点下去是 Neo 真值」，
+ * Neo 改版后两者会不一致（2026-12-01 用户诟病的「预览骗人」）。
+ *
+ * @param key    配色档
+ * @param isDark 当前是否深色（由调用方按 `themeMode` + 宿主明暗算好）
+ */
+export function presetSwatch(
+  key: ReaderTheme,
+  isDark: boolean,
+): { label: string; bg: string; fg: string } {
+  const p = THEME_PRESETS[key] ?? THEME_PRESETS.oldmagazine;
+  const live = key === "follow" ? null : getLiveNeoPalette(key, isDark);
+  const c = isDark && p.dark ? p.dark : p;
+  return { label: p.label, bg: live?.bg ?? c.bg, fg: live?.fg ?? c.fg };
+}
+
+/** 色板里除「跟随主题」外的精选套，顺序即 UI 顺序（真源在 `NEO_PALETTE_KEYS`） */
+export const THEME_PRESET_KEYS = NEO_PALETTE_KEYS;
 
 /** @deprecated 2026-09-29 设置整合：三档行宽 UI 已删；仅 normal 仍被 buildStyles 作为正文 padding 常量使用。 */
 export const LINE_WIDTH_PRESETS: Record<ReaderLineWidth, { label: string; padding: string }> = {
@@ -1560,16 +1719,18 @@ export const LAYOUT_PRESETS: Record<
   fill: {
     label: t("紧凑"),
     hint: t("页宽铺满、行距段距收紧，一屏装更多字"),
-    widthPct: 92,
+    widthPct: 95,
     margins: { top: 16, right: 16, bottom: 32, left: 12 },
-    lineHeight: 1.55,
+    // 2026-12-01：页宽最宽（940px 窗口约 53 字/行），行距必须抬到 1.6 ——
+    // 旧的 1.55 是给 92% 配的，宽度再涨 3 个点就不够用了（行距 26px 会串行）。
+    lineHeight: 1.6,
     paragraphSpacing: 0.5,
     letterSpacing: 0,
   },
   normal: {
     label: t("标准"),
     hint: t("出厂默认的页宽与节奏，长读最稳"),
-    widthPct: 75,
+    widthPct: 80,
     margins: { top: 24, right: 24, bottom: 44, left: 20 },
     lineHeight: 1.7,
     paragraphSpacing: 0.8,
@@ -1578,13 +1739,43 @@ export const LAYOUT_PRESETS: Record<
   loose: {
     label: t("宽松"),
     hint: t("窄页宽、大行距大段距，适合大屏慢读"),
-    widthPct: 68,
+    widthPct: 75,
     margins: { top: 40, right: 40, bottom: 60, left: 36 },
+    // 2026-12-01：与标准档只差 5 个点页宽（约 3 字/行），差异必须由
+    // **行距 + 段距**承担，否则两档看起来一模一样。故 1.9 / 1.25 不降。
     lineHeight: 1.9,
-    paragraphSpacing: 1.3,
-    letterSpacing: 0.02,
+    paragraphSpacing: 1.25,
+    // 字距归 0：W3C《中文排版需求》里「密排」才是中文默认，
+    // 加字距（旧 0.02em）是需要理由的例外，不是舒适度旋钮。
+    letterSpacing: 0,
   },
 };
+
+/**
+ * 估算每行字数（中文满排口径），给预设卡的副标用。
+ *
+ * ## 为什么需要这个函数
+ * `widthPct` 是「内容占视口百分比」（见 reader-style.ts 的 layoutMarginStyles），
+ * 它不是排版单位 —— 同样的 75%，在 800px 窗口是 35 字/行，在 1300px 窗口是 57 字/行。
+ * 用户看不懂「75%」，但看得懂「41 字/行」，所以卡片上要按**当前窗口**现算一次。
+ *
+ * 换算依据：中文全角 ≈ 1em ⇒ 每行字数 ≈ 内容宽 ÷ 字号；
+ * 拉丁字均宽 ≈ 0.5em，同样宽度约为 2 倍。参考 W3C《中文排版需求》：
+ * 正文一般 17–40 字/行，横排上限 48 字。
+ *
+ * @returns 取整后的字数；宽度/字号不可用时返回 0（调用方回退到旧文案）
+ */
+export function estimateCharsPerLine(
+  widthPct: number,
+  containerWidthPx: number,
+  fontSizePx: number,
+): number {
+  const fw = Number(fontSizePx);
+  const cw = Number(containerWidthPx);
+  const pct = Number(widthPct);
+  if (!(fw > 0) || !(cw > 0) || !(pct > 0)) return 0;
+  return Math.round((cw * Math.min(pct, 100)) / 100 / fw);
+}
 
 /**
  * 反查当前落在哪一档（全部被预设接管的键都相等才算命中）。
@@ -1831,8 +2022,40 @@ export class ReaderSettingsStore {
     if (!data || typeof data !== "object") return;
     if (data.__migratedWidthPct75 === true) return;
     data.__migratedWidthPct75 = true;
+    // 2026-12-01：加一道「确实是存量档」的判定。
+    //   本迁移是给**已经存在**的设置档补 75 的；而 75 现在只是三档之一，
+    //   出厂默认已改回 80。若不判空，全新安装（data 里没有 layout）也会被
+    //   写成 75 ⇒ 新用户一进来就是「宽松」而不是「标准」，与出厂默认打架。
+    if (typeof data.layout?.widthPct !== "number") return;
     if (!data.layout || typeof data.layout !== "object") data.layout = {};
     data.layout.widthPct = 75;
+  }
+
+  /**
+   * 一次性迁移（2026-12-01）：把「上一版强制迁移过、且一字未改」的档从 75 归位到 80。
+   *
+   * ## 为什么需要这一步
+   * v0.11.9 为了「耳目一新」把**所有**档强制写成 75。而这一版把三档划成
+   * 95 / 80 / 75 —— 75 从「出厂默认」降级成了「宽松」。于是那批用户的设置
+   * 变成「页宽 75 + 行距 1.7 + 段距 0.8」，与三档都不相等 ⇒ 面板显示「自定义」。
+   * 用户什么都没动，却被判成自定义，观感就是坏了。
+   *
+   * ## 为什么敢动用户的值
+   * 只在**完整命中 v0.11.9 迁移足迹**时才归位（75 + 1.7 + 0.8 + 上下 24/44）。
+   * 只要用户手动改过其中任何一项，足迹就不成立，一概不碰 ——
+   * 这与 `_migrateWidthPct75` 之后「尊重后改」的承诺一致。
+   */
+  private _migrateWidthPct80(data: any): void {
+    if (!data || typeof data !== "object") return;
+    if (data.__migratedWidthPct80 === true) return;
+    data.__migratedWidthPct80 = true;
+    const L = data.layout;
+    if (!L || typeof L !== "object") return;
+    if (L.widthPct !== 75) return;
+    if (data.lineHeight !== 1.7) return;
+    if (data.paragraph?.paragraphSpacing !== 0.8) return;
+    if (L.marginTopPx !== 24 || L.marginBottomPx !== 44) return;
+    L.widthPct = 80;
   }
 
   private _migrateMargins(data: any): void {
@@ -1910,6 +2133,12 @@ export class ReaderSettingsStore {
   /** 旧数据 → 补齐默认值（顶层 + text/paragraph/layout/note 子对象逐层合并） */
   private _mergeDefaults(data: any): ReaderSettings {
     this._migrateTheme(data);
+    // 2026-12-01：把旧「深色专属档 / 深色自定义底色」换算成 themeMode（须在归位之前）
+    this._migrateThemeDarkIntent(data);
+    // 2026-12-01 配色维度固定为「跟随思源」：UI 里不再有选择入口，所以每次加载都无条件归位。
+    //   为什么不用 `__migrated*` 标记：标记只迁一次，而旧值一旦活下来就没有 UI 能改回去。
+    //   上面两个迁移只负责**明暗**（themeMode），配色本身一律归 follow。
+    if (data && typeof data === "object") data.theme = "follow";
     // 2026-10-07：剔除已删除的 `paragraphHover`（段落悬停高亮）。
     // 该机制是为了「适配思源风格」自己加的，Readest 没有；用户反馈
     // 「鼠标停在文字上（没选中）就有一层浅深色背景」指的就是它，已整体删除。
@@ -1921,6 +2150,8 @@ export class ReaderSettingsStore {
     this._migrateMargins(data);
     // 2026-11-30：本次一次性把页宽统一到 75%（标记后不再改）
     this._migrateWidthPct75(data);
+    // 2026-12-01：把上一步刚压到 75 且一字未改的档归位到 80（标准档）
+    this._migrateWidthPct80(data);
     this._migrateTextAlign(data);
     // 2026-11-04：字距/词距 px → em（依赖 fontSize，须在合并默认值前跑）。
     this._migrateSpacingEm(data);
@@ -1949,16 +2180,11 @@ export class ReaderSettingsStore {
    *   · `theme: "almond"` 等   → 浅色配色
    *
    * 拆分后目标：
-   *   · theme     = 配色（auto → light，即默认白底）
+   *   · theme     = 配色（2026-12-01 起恒为 follow，本函数不再写它）
    *   · themeMode = auto（跟随） / dark（强制深色）
    *
-   * 判定规则：
-   *   - `auto` → themeMode=auto，theme=light（配色回到出厂默认 → 仍跟随思源配色，与旧行为一致）
-   *   - 深色配色档 → themeMode=dark，**保留原配色**（用户明确选了这份配色，不能动）
-   *   - 其余 → themeMode=auto，保留配色
-   *
-   * 深色配色那批**不动 theme**，只补 themeMode=dark：这样「夜间配色 + 强制深色」
-   * 观感与旧版完全一致，同时其它配色从此不再被明暗设置改写。
+   * 判定规则：深色配色档（night / dark / gold）→ themeMode=dark；`auto` 与其余档 → auto。
+   * 这样「夜间配色」的老用户观感不变，其它配色从此不再被明暗设置改写。
    */
   private _migrateTheme(data: any): void {
     if (!data || typeof data !== "object") return;
@@ -1967,16 +2193,39 @@ export class ReaderSettingsStore {
     if (data.themeMode !== undefined) return; // 已迁移过（新档）
 
     if (t === "auto") {
-      data.theme = "light";
       data.themeMode = "auto";
       return;
     }
     if (t === "night" || t === "dark" || t === "gold") {
-      // 保留配色，只把「深色」这个意图搬到 themeMode
+      // 只把「深色」这个意图搬到 themeMode（配色由 _mergeDefaults 统一归位成 follow）
       data.themeMode = "dark";
       return;
     }
     data.themeMode = "auto";
+  }
+
+  /**
+   * 存量迁移：旧「深色档」→ `themeMode = "dark"`（2026-12-01 配色固定跟随思源之后）。
+   *
+   * 配色字段每次加载都会被 `_mergeDefaults` 无条件归位成 follow，所以这里**只管明暗**：
+   * 当初选 night / dark / gold，或亲手取过一个**深底**颜色，说明用户要的是深色阅读，
+   * 不能因为配色档下线就被抹回「跟随系统」。浅色档（almond / autumn / green / blue / light）
+   * 只是颜色偏好、不携带明暗意图，一律不动。
+   *
+   * 不需要幂等标记：归位之后 theme 恒为 follow，本函数第二次进来就直接返回。
+   */
+  private _migrateThemeDarkIntent(data: any): void {
+    if (!data || typeof data !== "object") return;
+    const old = data.theme as string | undefined;
+    if (!old || old === "follow") return;
+    if (old === "night" || old === "dark" || old === "gold") {
+      data.themeMode = "dark";
+      return;
+    }
+    if (old === "custom") {
+      const hsl = hexToHslLite(data.customBg);
+      if (hsl && hsl.l < 0.42) data.themeMode = "dark";
+    }
   }
 
   /** 把两个分片的当前值推给各自的订阅者 */

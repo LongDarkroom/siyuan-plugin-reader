@@ -19,16 +19,11 @@
   /**
    * 控件选项的统一形状（2026-10-07）。
    * 与 schema 的 `RowDef.options` / `asyncOptions` 返回值对齐 ——
-   * `bg` / `fg` 只在主题色板（swatches）用得上，但统一写在这里
-   * 可以避免三个来源被推成联合类型后模板里访问 `o.bg` 报错。
+   * 统一写在这里可以避免三个来源被推成联合类型后模板里访问属性报错。
    */
   interface Option {
     value: string | number;
     label: string;
-    /** 色板格底色（仅 swatches 用） */
-    bg?: string;
-    /** 色板格前景色（仅 swatches 用） */
-    fg?: string;
     /** 预设卡副标（仅 presetCards 用） */
     meta?: string;
   }
@@ -101,14 +96,18 @@
    * 另有「运行时异步选项」通道（`row.asyncOptions`）：系统音色这类只能在
    *   浏览器里枚举的选项（TTS 发音人），schema 阶段拿不到，须挂载后异步取。
    *
-   * 分四步：① static options（非空即走）→ ② Svelte store（响应式，值变化自动重算）
-   *   → ③ 静态数组 optionsFrom → ④ asyncOpts（初始空数组，{#each} 安全）。
+   * 分五步：① 函数式 options（按 settings / extra 现算，2026-12-01 加）
+   *   → ② static options（非空即走）→ ③ Svelte store（响应式，值变化自动重算）
+   *   → ④ 静态数组 optionsFrom → ⑤ asyncOpts（初始空数组，{#each} 安全）。
    *   全部用 try/catch 包裹，防止 store 读取失败带崩整棵组件树。
    *   `smoke-settings-crash.test.mjs` 有一条回归断言检查最终 fallback 到 `??` 兜底
    *   （`{#each undefined}` 会抛错，是一类真实崩溃）。
    */
   $: rawOptions = (() => {
     try {
+      if (typeof row.options === "function") {
+        return row.options(settings ?? {}, extra ?? {});
+      }
       if ((row.options ?? []).length > 0) return row.options;
       // optionsFrom 是联合类型（readonly string[] | Writable<...>），只有 store 那一支
       // 有 subscribe ⇒ 用 in 收窄，不做 as any（2026-11-03）。
@@ -130,9 +129,9 @@
   /**
    * 收窄成统一类型（2026-10-07）。
    *
-   * 不收窄的话 TS 会把上面三个来源推成联合类型，模板里访问 `o.bg`
-   * （只有主题色板 swatches 用得到）就报
-   * 「Property 'bg' does not exist on type '{ value: string; label: string; }'」。
+   * 不收窄的话 TS 会把上面三个来源推成联合类型，模板里访问 `o.meta`
+   * （只有预设卡 presetCards 用得到）就报
+   * 「Property 'meta' does not exist on type '{ value: string; label: string; }'」。
    * 统一成 Option[] 后模板侧不必再做类型体操。
    */
   $: options = rawOptions as Option[];
@@ -637,42 +636,6 @@
               ></button>
             {/each}
           </div>
-        </div>
-
-      {:else if row.ctrl === "swatches"}
-        <!--
-          主题色板宫格（对齐 Readest：3 列 × N 行，每格 Aa + 名称，末格自定义）
-          · 每格用该档**真实的 bg/fg** 上色，而不是统一底色 —— 用户能「看见」配色本身，
-            这是 Readest 色板的关键设计（挑颜色时看的是颜色，不是文字）。
-          · auto 档（跟随思源）底色会随思源主题变，用 CSS 变量取当前思源背景/前景。
-          · custom 档显示用户当前取色结果；未取色时回退中性灰。
-        -->
-        <div class="rw-swatches" class:cols-4={options.length > 9}>
-          {#each options as o}
-            <!-- custom 档的底色是「用户当前取色结果」，schema 只能给静态兜底，
-                 故在此按 settings.customBg / customFg 动态取真实值。 -->
-            {@const swBg = o.value === "custom"
-              ? (getByPath(settings, "customBg") || "#ffffff")
-              : o.value === "auto"
-                ? "var(--b3-theme-background,#fff)"
-                : o.bg}
-            {@const swFg = o.value === "custom"
-              ? (getByPath(settings, "customFg") || "#222222")
-              : o.value === "auto"
-                ? "var(--b3-theme-on-background,#222)"
-                : o.fg || o.bg}
-            <button
-              type="button"
-              class:on={safeValue === o.value}
-              class:custom={o.value === "custom"}
-              title={o.label}
-              style={swBg ? `--sw-bg:${swBg};--sw-fg:${swFg}` : ""}
-              on:click={() => emit(o.value)}
-            >
-              <span class="rw-swatch-aa">Aa</span>
-              <span class="rw-swatch-label">{o.label}</span>
-            </button>
-          {/each}
         </div>
 
       {:else if row.ctrl === "entry"}

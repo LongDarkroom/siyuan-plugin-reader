@@ -34,10 +34,12 @@ import {
   // 2026-10-07：选区色的深浅判定改为「按预设 bg 实际亮度算」，
   // 需要读THEME_PRESETS（原先按名字硬编码 ['night','dark']，会漏判 gold 等深色配色）。
   THEME_PRESETS,
+  type ReaderTheme,
 } from "./reader-settings.ts";
 import { resolveCjkFamily } from "./builtin-fonts.ts";
 
-export type ReaderStyleTheme = "light" | "almond" | "autumn" | "green" | "blue" | "night" | "dark" | "gold" | "custom";
+/** 配色档（与 reader-settings.ts 的 ReaderTheme 同一真源：跟随 + Neo 精选） */
+export type ReaderStyleTheme = ReaderTheme;
 
 /** 主题明暗模式（2026-10-07）：与配色**互不影响** */
 export type ReaderStyleThemeMode = "auto" | "light" | "dark";
@@ -66,10 +68,6 @@ export interface ReaderStyleInput {
    * 缺省 undefined 时按 auto 处理（兼容旧设置档）。
    */
   themeMode?: ReaderStyleThemeMode;
-  customFg?: string;
-  customBg?: string;
-  /** 自定义背景图 URL（theme=custom 时生效，2026-08-27 晚 P2.3） */
-  customBgImage?: string;
   lineWidth: ReaderStyleLineWidth;
   /** 字体来源（只用于决定 fontCss 是否非空；不参与本模块其他逻辑） */
   fontMode: "follow-siyuan" | "custom" | "system" | "classified";
@@ -193,15 +191,110 @@ export interface ReaderStyleOutput {
 }
 
 /** 把设置转换为 buildReaderStyles 用的派生参数 */
+
+/* ============================================================
+ * 颜色解析（2026-12-01 · Neo 适配）
+ * ----------------------------------------------------------------
+ * 背景：`--b3-theme-primary` 在 Neo / Asri 等主题里是 `oklch(from var(--b3-theme-accent) …)`，
+ * 经 getComputedStyle 拿到的 computed value 是 `oklch(0.547 0.14 22.87)` —— **不是 hex**。
+ * 此前所有颜色工具（isColorDark / hexToHsl / hexToRgba）都只认 `#rrggbb`，
+ * 于是「选区色 / 搜索高亮」在这类主题下**静默回落成默认蓝**，
+ * 「配色与明暗适配」也整段失效（hexToHsl 返回 null → 原样返回）。
+ *
+ * 现在的分工：
+ *   · 纯函数解析 hex / rgb() / rgba() / hsl() —— 覆盖思源内置主题与绝大多数第三方主题
+ *   · `oklch()` / `color()` 这类现代语法交给调用方的 `toRgb` 注入（浏览器 canvas 采样，
+ *     见 ReaderView 的 sampleCssColorToRgb）—— 纯函数区不引入 DOM 依赖，Node 仍可单测
+ * ============================================================ */
+
+export type RgbTuple = [number, number, number];
+
+const clamp255 = (n: number): number => Math.max(0, Math.min(255, Math.round(n)));
+
+/** HSL(0-360, 0-1, 0-1) → [r,g,b] */
+function hslToRgbTuple(h: number, s: number, l: number): RgbTuple {
+  const hue = ((h % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+  const m = l - c / 2;
+  let rgb: RgbTuple;
+  if (hue < 60) rgb = [c, x, 0];
+  else if (hue < 120) rgb = [x, c, 0];
+  else if (hue < 180) rgb = [0, c, x];
+  else if (hue < 240) rgb = [0, x, c];
+  else if (hue < 300) rgb = [x, 0, c];
+  else rgb = [c, 0, x];
+  return [clamp255((rgb[0] + m) * 255), clamp255((rgb[1] + m) * 255), clamp255((rgb[2] + m) * 255)];
+}
+
+/**
+ * 任意「基础语法」CSS 颜色 → [r,g,b]；无法解析返回 null。
+ *
+ * 刻意**不**实现 oklch：手写色域映射容易算错（还要处理 P3 → sRGB），
+ * 交给浏览器采样才是唯一可信的路径（见 cssColorToRgba 的 toRgb 参数）。
+ */
+export function parseCssColor(input: string): RgbTuple | null {
+  const raw = (input || "").trim();
+  if (!raw) return null;
+
+  // #rgb / #rgba
+  let m = /^#([0-9a-f]{3,4})$/i.exec(raw);
+  if (m) {
+    const [r, g, b] = m[1].slice(0, 3).split("").map((c) => parseInt(c + c, 16));
+    return [r, g, b];
+  }
+  // #rrggbb / #rrggbbaa
+  m = /^#([0-9a-f]{6})(?:[0-9a-f]{2})?$/i.exec(raw);
+  if (m) {
+    const n = parseInt(m[1], 16);
+    return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff];
+  }
+  // rgb() / rgba()（兼容空格与逗号分隔、百分比通道）
+  m = /^rgba?\(\s*([\d.]+%?)[\s,]+([\d.]+%?)[\s,]+([\d.]+%?)/i.exec(raw);
+  if (m) {
+    const ch = (s: string) =>
+      clamp255(s.endsWith("%") ? parseFloat(s) * 2.55 : parseFloat(s));
+    const [r, g, b] = [ch(m[1]), ch(m[2]), ch(m[3])];
+    if ([r, g, b].every((v) => Number.isFinite(v))) return [r, g, b];
+    return null;
+  }
+  // hsl() / hsla()
+  m = /^hsla?\(\s*([\d.]+)(?:deg)?[\s,]+([\d.]+)%[\s,]+([\d.]+)%/i.exec(raw);
+  if (m) return hslToRgbTuple(parseFloat(m[1]), parseFloat(m[2]) / 100, parseFloat(m[3]) / 100);
+
+  return null;
+}
+
+/**
+ * 任意 CSS 颜色 → `rgba(r,g,b,a)`。
+ *
+ * @param toRgb 纯函数解析不了时（oklch/color(display-p3 …)）的兜底采样
+ * @param fallback 连兜底都失败时的基色（默认思源蓝）
+ */
+export function cssColorToRgba(
+  color: string,
+  alpha: number,
+  toRgb?: (color: string) => RgbTuple | null,
+  fallback = "#0f6bff"
+): string {
+  let rgb = parseCssColor(color);
+  if (!rgb && toRgb) {
+    try {
+      rgb = toRgb(color);
+    } catch {
+      rgb = null;
+    }
+  }
+  if (!rgb) rgb = parseCssColor(fallback) ?? [15, 107, 255];
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
+}
+
 /** 判断颜色是否为深色（用于「跟随思源」深色模式下的代码块/链接配色） */
-function isColorDark(hex: string): boolean {
-  const c = (hex || "").replace("#", "").trim();
-  if (c.length < 6) return false;
-  const r = parseInt(c.slice(0, 2), 16) || 0;
-  const g = parseInt(c.slice(2, 4), 16) || 0;
-  const b = parseInt(c.slice(4, 6), 16) || 0;
+function isColorDark(color: string): boolean {
+  const rgb = parseCssColor(color);
+  if (!rgb) return false;
   // 相对亮度（Rec. 601 luma），< 0.5 视为深色
-  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  const luminance = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255;
   return luminance < 0.5;
 }
 
@@ -222,13 +315,19 @@ function isColorDark(hex: string): boolean {
  * 用 HSL 而非直接 RGB 缩放：RGB 缩放会让饱和色（如赤金）变成脏灰。
  * ============================================================ */
 
-/** #rrggbb → HSL（h:0-360, s:0-1, l:0-1）；非hex 返回 null */
-function hexToHsl(hex: string): { h: number; s: number; l: number } | null {
-  const c = (hex || "").replace("#", "").trim();
-  if (c.length < 6) return null;
-  const r = parseInt(c.slice(0, 2), 16) / 255;
-  const g = parseInt(c.slice(2, 4), 16) / 255;
-  const b = parseInt(c.slice(4, 6), 16) / 255;
+/**
+ * 任意基础语法颜色 → HSL（h:0-360, s:0-1, l:0-1）；解析不了返回 null。
+ *
+ * 2026-12-01：此前只认 `#rrggbb`。Neo 的 `--b3-theme-border` 等是 `oklch(…)`，
+ * 走到这里返回 null ⇒ `adaptPresetToMode` 原样返回 ⇒ 「跟随色 + 强制明暗」整段失效。
+ * 现在先走 `parseCssColor`（oklch 由调用方预先转 hex，见 ReaderView.siyuanPaletteOf）。
+ */
+function hexToHsl(color: string): { h: number; s: number; l: number } | null {
+  const rgb = parseCssColor(color);
+  if (!rgb) return null;
+  const r = rgb[0] / 255;
+  const g = rgb[1] / 255;
+  const b = rgb[2] / 255;
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   const l = (max + min) / 2;
@@ -319,6 +418,84 @@ export function adaptPresetToMode(
 }
 
 /**
+ * 两个颜色按比例混合（`ratio=0` 取 a，`1` 取 b），输出 `#rrggbb`。
+ *
+ * 为什么不用 CSS `color-mix()`：这些值要写进**内联 style 的自定义属性**
+ * 再被 380+ 处 `var()` 消费，`color-mix` 在旧内核/部分 WebView 里不一定解析，
+ * 一旦失效就是「整条声明无效 → 掉回浏览器默认色」的静默事故。
+ * 纯函数算好 hex，任何环境都不会翻车。
+ */
+export function mixColor(a: string, b: string, ratio: number): string {
+  const ca = parseCssColor(a);
+  const cb = parseCssColor(b);
+  if (!ca || !cb) return ca ? a : (cb ? b : a);
+  const k = Math.max(0, Math.min(1, ratio));
+  const ch = (i: number) => Math.round(ca[i] + (cb[i] - ca[i]) * k);
+  const hex = (v: number) => v.toString(16).padStart(2, "0");
+  return `#${hex(ch(0))}${hex(ch(1))}${hex(ch(2))}`;
+}
+
+/**
+ * 阅读器**界面层**令牌（2026-12-01）。
+ *
+ * ## 为什么需要这层
+ * 配色档（`THEME_PRESETS`）只给了 bg/fg/fg2 三个值 —— 那是书页需要的全部。
+ * 但工具栏、抽屉、弹层、设置弹窗写的是 `--b3-theme-surface` / `--b3-border-color`
+ * 这些**宿主令牌**，于是选「旧杂志」时只有书页变米黄、界面还是思源原色，
+ * 用户看到的是「只换了一半」。
+ *
+ * 现在由 `applyChromePalette()` 把这些令牌**在这个阅读器子树内**重挂一份，
+ * 值就来自这里：要么用 Neo 给出的真实值（`live`），要么按 bg/fg 混出来。
+ */
+export interface ChromeTokens {
+  /** L0 页面底 */
+  bg: string;
+  /** L1 常驻面（工具栏 / 弹层 / 面板） */
+  surface: string;
+  /** 比底色稍亮/稍深一档（hover 底、分组底） */
+  backgroundLight: string;
+  onBg: string;
+  onSurface: string;
+  onSurfaceLight: string;
+  border: string;
+  /** 列表 hover（半透明，叠在任何底色上都成立） */
+  listHover: string;
+}
+
+/**
+ * 由一套配色派生界面层令牌。
+ *
+ * @param palette 当前**已适配明暗**的配色（`deriveStyleOutput()` 的输出）
+ * @param live    Neo 那三套的真实令牌（bg/surface/border/…）；
+ *                缺哪项就用混色补哪项 —— 用户没装 Neo 时整份都靠混色
+ */
+export function chromeTokensOf(
+  palette: { bg: string; fg: string; fg2: string },
+  live?: Partial<ChromeTokens> | null,
+): ChromeTokens {
+  const { bg, fg, fg2 } = palette;
+  const derived: ChromeTokens = {
+    bg,
+    // 面比底色「厚」一点：浅色主题往下压、深色主题往上提，都靠往 fg 方向混
+    surface: mixColor(bg, fg, 0.045),
+    backgroundLight: mixColor(bg, fg, 0.028),
+    onBg: fg,
+    onSurface: fg2,
+    onSurfaceLight: mixColor(fg, bg, 0.42),
+    border: mixColor(bg, fg, 0.14),
+    listHover: cssColorToRgba(fg, 0.06),
+  };
+  if (!live) return derived;
+  const out = { ...derived };
+  for (const k of Object.keys(out) as (keyof ChromeTokens)[]) {
+    const v = live[k];
+    // 空串/undefined 一律当「没给」—— Neo 某些档可能不定义 --b3-border-color
+    if (typeof v === "string" && v.trim()) out[k] = v;
+  }
+  return out;
+}
+
+/**
  * 解析「最终明暗」：显式模式优先，auto 时看系统/思源。
  *
  * @param mode     设置里的明暗模式（undefined 视为 auto）
@@ -335,51 +512,33 @@ export function resolveDark(
 
 export function deriveStyleOutput(
   settings: ReaderStyleInput,
-  preset: { bg: string; fg: string; fg2: string },
+  preset: { bg: string; fg: string; fg2: string; dark?: { bg: string; fg: string; fg2: string } },
   lineWidthPreset: { padding: string },
   /** 宿主当前明暗（themeMode=auto 时用）；缺省按亮色 */
   sysDark = false
 ): ReaderStyleOutput {
   /**
-   * 明暗判定（2026-10-08 修正 B1：深色配色被洗白）。
+   * 明暗判定：**只由 themeMode 决定**（2026-12-01）。
    *
-   * ## 旧实现的 bug（实测复现）
-   *   theme=night（preset.bg = #23262e）+ themeMode=auto + 宿主浅色
-   *     → 输出 bg = #f1f1f4    ← **选了夜间配色却得到浅色背景**
-   *   night / dark / gold 三档全中。
+   * 旧版这里有一条「选了深色配色 ⇒ 至少是深色」的下限规则（legacyDark），
+   * 它为 night / dark / gold 三个深色专属档服务：那三档的 bg 本身就是深色，
+   * 选它却渲染成浅色会自相矛盾。
    *
-   * ## 根因
-   * 旧写法是 `resolveDark(themeMode, themeMode ? sysDark : legacyDark || sysDark)`
-   * —— 只要 `themeMode` 存在（**新档一律有**，默认 `"auto"`），
-   * 就走 `sysDark` 分支，`legacyDark` **永远读不到**。
-   * 而 legacyDark 的初衷恰恰是「选了夜间配色就保持深色」。
-   *
-   * ## 现在的规则：配色自身的深浅是**下限**
-   * 见下方 `|| legacyDark`。
-   *
-   * 语义：「用户选了深色配色 ⇒ 一定是深色」，不再被 themeMode 洗白。
-   * 这也符合直觉 —— 色板里那三格的底色本身就是深色（用户亲眼看得见），
-   * 选它却渲染成浅色是自相矛盾。
-   *
-   * 反向**不**加约束：选浅色配色 + themeMode=dark 时仍走适配转深
-   *（如「杏仁黄」+ 深色模式 → 深棕 #3f2f12）—— 那是用户主动要求的明暗切换。
+   * 色板收敛后深色专属档已删除，深色改由每套配色的 `preset.dark` 表达，
+   * 于是这条下限规则失去服务对象 —— 留着反而会让「选了旧杂志 + 强制浅色」
+   * 这种明确指令被配色自身的旧状态推翻。所以一并退役。
    */
-  const legacyDark = settings.theme === "dark" || settings.theme === "night" || settings.theme === "gold";
-  const isDark =
-    resolveDark(settings.themeMode, settings.themeMode ? sysDark : legacyDark || sysDark) ||
-    legacyDark;
+  const isDark = resolveDark(settings.themeMode, sysDark);
 
-  // 配色与目标明暗冲突时做适配（如「杏仁黄」+ 深色模式），
-  // 而不是把配色换成 night/dark —— 后者就是用户报的「点主题模式配色跟着变」。
-  const adapted = settings.theme === "custom"
-    ? {
-        bg: settings.customBg || preset.bg,
-        fg: settings.customFg || preset.fg,
-        // 自定义配色**完全尊重用户取的值**，绝不做明暗适配 ——
-        // 那是用户亲手调的色，改了就违背预期。
-        fg2: preset.fg2,
-      }
-    : adaptPresetToMode(preset, isDark);
+  /**
+   * 配色选择：
+   *   · 预设带 `dark` 且目标是深色 → **直接取原生深色档**
+   *     （Neo 那三套的深色是设计者调过的，比算法压暗的灰更地道）；
+   *   · 没有 `dark`（如「跟随主题」）→ 交给 adaptPresetToMode 按目标明暗派生：
+   *     浅宿主 + 强制深色时压暗，且保住色相，不会换成另一套配色。
+   */
+  const active = isDark && preset.dark ? preset.dark : preset;
+  const adapted = preset.dark ? active : adaptPresetToMode(active, isDark);
 
   return {
     bg: adapted.bg,
@@ -457,7 +616,16 @@ export function captureSiyuanThemeVars(
    * 原样桥接进 iframe 后缺少 `--b3-theme-accent`，整条颜色声明失效。
    * 链接色是唯一必须解析后再用的（否则回落到主色时同样失效）。
    */
-  resolveColor?: (raw: string, fallback: string) => string
+  resolveColor?: (raw: string, fallback: string) => string,
+  /**
+   * 可选：把现代颜色语法（`oklch(…)` / `color(display-p3 …)`）采样成 RGB。
+   *
+   * 为什么需要单独一个注入点：`parseCssColor` 只覆盖 hex / rgb() / hsl()，
+   * 而 Neo 的 `--b3-theme-primary` 经计算后是 `oklch(0.547 0.14 22.87)` ——
+   * 手写 oklch→sRGB 转换容易在色域映射上算错，交给浏览器 canvas 采样才可信。
+   * 本模块保持纯函数（Node 可测），DOM 依赖由调用方注入。
+   */
+  toRgb?: (color: string) => RgbTuple | null
 ): SiyuanThemeVars {
   const primary = get("--b3-theme-primary", "#0f6bff");
   const rawLink = get("--b3-protyle-inline-link-color", "#185FA5");
@@ -480,28 +648,23 @@ export function captureSiyuanThemeVars(
     markBg: get("--b3-protyle-inline-mark-background", "#ffe9a8"),
     // 选区色：思源主色 40% 透明（2026-10-07 对标 Readest `getDarkSelectionStyles`）
     // 仅暗色主题用；浅色主题不输出选区色、走浏览器原生（同 Readest）。
-    selectionBg: hexToRgba(primary, 0.4),
+    // 2026-12-01：改用 cssColorToRgba，Neo 的 oklch 主色不再回落默认蓝。
+    selectionBg: cssColorToRgba(primary, 0.4, toRgb),
     // 搜索高亮：主色 70% 透明（更深更显眼，与 40% 选区色错开）
-    searchHighlight: hexToRgba(primary, 0.7),
+    searchHighlight: cssColorToRgba(primary, 0.7, toRgb),
     // 错误色：思源 --b3-theme-error
     error: get("--b3-theme-error", "#d44c47"),
   };
 }
 
 /**
- * hex → rgba 简单换算（不支持 #rrggbbaa 8 位形式，思源 v3.8 也不输出 8 位）
- * 用于 selectionBg / searchHighlight 等「主色 + 透明度」预计算。
- * 2026-10-07：这也是选区色**唯一**的计算来源（原先还有 color-mix 派生作为"精细版"，
- * 但它与 transparent 插值成中性灰，反而偏离了设计意图，已删）。
+ * 兼容旧调用：hex → rgba。
+ *
+ * @deprecated 2026-12-01 起统一走 {@link cssColorToRgba}（支持 rgb()/hsl()/oklch 兜底）。
+ * 保留这个薄封装只为不打断既有测试与外部引用，新代码不要再用。
  */
 function hexToRgba(hex: string, alpha: number): string {
-  const m = /^#?([0-9a-fA-F]{6})$/.exec(hex.trim());
-  if (!m) return `rgba(15, 107, 255, ${alpha})`; // fallback to default primary
-  const n = parseInt(m[1], 16);
-  const r = (n >> 16) & 0xff;
-  const g = (n >> 8) & 0xff;
-  const b = n & 0xff;
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  return cssColorToRgba(hex, alpha);
 }
 
 /**
@@ -919,7 +1082,9 @@ export function buildReaderStyles(
     // 浅色下返回空串（用浏览器原生），暗色给主色 40%。
     // isEink 暂传 false —— 本项目没有墨水屏判定（思源移动端非墨水屏主力场景），
     // 保留参数是为了将来接入时不用改签名。
-    selectionStyles(settings.theme, false),
+    // 2026-12-01：明暗直取 o.isDark —— 「跟随主题」档的深浅由宿主决定，
+    // 不能再按 THEME_PRESETS 里的占位色判（深色宿主会被误判成浅色）。
+    selectionStyles(settings.theme, false, o.isDark),
   ];
   // 思源调色板桥接块须在所有 var() 使用之前声明；仅当传入 siyuanVars 才前置，避免空字符串留下多余换行
   const bridge = siyuanVars ? siyuanVarBridgeStyles(siyuanVars) + "\n" : "";
@@ -1091,8 +1256,9 @@ export function minFontSizeStyles(minFontSize: number, fontSize?: number): strin
  *   思源 Dark  + 书 dark     → 选区 = 亮蓝 30%（color-mix 衍生）
  *   思源自定义主色           → 选区 = 自定义色 25%
  *
- * @param theme 书内主题（"auto" / "light" / "sepia" / "night" / "dark" / "almond" / ...）
- *               仅 sepia/night/almond/autumn 等暖/暗主题需要色温调节；light/dark 走默认
+ * @param theme 配色档（"follow" + `NEO_PALETTE_KEYS`，见 reader-settings.ts）。
+ *              精选档的静态颜色都是浅色，
+ *              深色需求由调用方传 `isDarkOverride` 表达，别再靠档名猜。
  */
 /** 某配色是否深色（按预设 bg 的实际亮度，相对亮度 < 0.5 判深） */
 function isThemeDark(theme: string): boolean {
@@ -1125,11 +1291,24 @@ function isThemeDark(theme: string): boolean {
  * @param theme 当前配色（决定明暗）
  * @param isEink 是否电子墨水屏
  */
-export function selectionStyles(theme: string = "auto", isEink = false): string {
+export function selectionStyles(
+  theme: string = "auto",
+  isEink = false,
+  /**
+   * 明暗直取（2026-12-01 新增）。
+   *
+   * 为什么需要：`theme` 只能按静态色板判深浅，而「跟随主题」档的预设是一份占位色，
+   * 真实底色取决于宿主 —— 深色 Neo 下会被判成浅色 → 不输出选区色 → 靠浏览器原生（几乎看不见）。
+   * 由调用方把 `deriveStyleOutput().isDark`（已含跟随/适配结果）传进来即可。
+   * 缺省时保持旧行为（按色板判）。
+   */
+  isDarkOverride?: boolean
+): string {
   // 深色判定：按预设 bg 的实际亮度算，**不按名字硬编码列表**。
-  // 色板会增减（2026-10-07 就有「赤金 gold」加入），硬编码 ["night","dark"]
-  // 会在新增深色配色时静默漏判 —— 深色底上用浏览器原生选区色几乎不可见。
-  const isDark = isThemeDark(theme);
+  // 色板会增减，硬编码档名（曾经的 ["night","dark"]）会在换色板时静默漏判 ——
+  // 深色底上用浏览器原生选区色几乎不可见。2026-12-01 色板收敛后，
+  // 深色全部来自 `preset.dark` 或宿主，故实参一律由调用方传 isDarkOverride。
+  const isDark = isDarkOverride ?? isThemeDark(theme);
 
   // 浅色 → 刻意返回空串：不用选区色，交给浏览器原生（同 Readest）
   if (!isDark && !isEink) return "";
@@ -1167,28 +1346,12 @@ export function selectionStyles(theme: string = "auto", isEink = false): string 
  * 这样能避免与 fontCss() 注入的宿主字体（如「霞鹜文楷」）冲突。
  */
 export function bodyStyles(o: ReaderStyleOutput, settings: ReaderStyleInput): string {
-  const rawImg = settings.theme === "custom" ? (settings.customBgImage || "").trim() : "";
-  const img = rawImg ? rawImg.replace(/"/g, "%22").replace(/\)/g, "%29") : "";
   // 2026-10-27 深色强制提亮：按**解析后的实际背景亮度**判深（isColorDark(o.bg)，
-  // 不按主题名硬编码——custom/新增配色都能正确判定）。深色主题下书籍 CSS 写死
+  // 不按主题名硬编码——新增配色都能正确判定）。深色主题下书籍 CSS 写死
   // 的黑字（如 Calibre 转换书在段落 class 上 color:rgb(0,0,0)）会「深底深字」，
   // 此时无论开关如何都自动启用书籍颜色覆盖（黑字→主题浅色）；
   // 浅色背景该值为 false，行为与旧版完全一致（尊重书籍配色）。
   const darkOverride = settings.overrideBookColor === true || isColorDark(o.bg);
-  if (img) {
-    // 2026-08-27 晚（P2.3 自定义背景图）：拆简写 background，避免 image 被覆盖
-    return `
-body {
-  background-color: ${o.bg} !important;
-  background-image: url("${img}") !important;
-  background-size: cover !important;
-  background-position: center !important;
-  background-repeat: no-repeat !important;
-  background-attachment: fixed !important;
-  color: ${o.fg} !important;
-  line-height: ${settings.lineHeight} !important;
-}${bookColorOverrideStyles(darkOverride, o)}`.trim();
-  }
   return `
 /* === 搜索高亮：主色 70% 透明（更深更显眼，与 40% 选区色错开） === */
 mark.reword-search-hit,
@@ -2292,12 +2455,12 @@ export function layoutMarginStyles(input?: {
     ? "0px"
     : input?.followSiyuanMargin && input?.sideMarginPx
       ? `${input.sideMarginPx.left}px`
-      : `${((100 - (input?.widthPct ?? 75)) / 2).toFixed(2)}%`;
+      : `${((100 - (input?.widthPct ?? 80)) / 2).toFixed(2)}%`;
   const sideR = input?.widthMode === "fixed"
     ? "0px"
     : input?.followSiyuanMargin && input?.sideMarginPx
       ? `${input.sideMarginPx.right}px`
-      : `${((100 - (input?.widthPct ?? 75)) / 2).toFixed(2)}%`;
+      : `${((100 - (input?.widthPct ?? 80)) / 2).toFixed(2)}%`;
   // 2026-10-07：分栏数。1=单栏（不输出 column-count，避免干扰书籍自身的多栏样式
   //   ——有些 EPUB 正文本身就是多栏排版，硬写 column-count:1 会把它压平）。
   //   >1 时才输出，与 column-gap 配套生效。

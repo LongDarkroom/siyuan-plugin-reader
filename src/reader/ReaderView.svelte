@@ -144,7 +144,6 @@ import { getLogger } from "../core/logger.ts";
     READER_DEFAULT_SETTINGS,
     READER_FONT_SIZE_MIN,
     READER_FONT_SIZE_MAX,
-    THEME_PRESETS,
     LINE_WIDTH_PRESETS,
     FLOW_PRESETS,
     FONT_MODE_PRESETS,
@@ -160,7 +159,6 @@ import { getLogger } from "../core/logger.ts";
     type ReaderSettings,
     type ReaderSettingsLike,
     type ReaderLayoutPresetKey,
-    type ReaderTheme,
     type ReaderFontMode,
     type NoteInsertPosition,
     type NoteTemplatePreset,
@@ -182,12 +180,15 @@ import { getLogger } from "../core/logger.ts";
   import {
     buildReaderStyles,
     // 2026-10-07：applyContainerBg 需要它做明暗适配（否则容器与书页颜色分叉）。
-    // 此前容器直接用 themeOf().bg = 原始配色，深色模式下书页深、容器白，对撞刺眼。
+    // 此前容器直接用 siyuanPaletteOf().bg = 原始配色，深色模式下书页深、容器白，对撞刺眼。
     deriveStyleOutput,
     getDefaultCjkFontStack,
     buildFontFamilyLists,
     captureSiyuanThemeVars,
     neutralizeBadFontFaces,
+    // 2026-12-01 Neo 适配：oklch 主色要转成 rgba 才能做选区色（纯函数部分在 reader-style）
+    parseCssColor,
+    type RgbTuple,
   } from "../reader/reader-style";
   // 2026-11-13 内置中文字体（思源宋体 / 思源黑体，随插件分发，见 scripts/build_builtin_fonts.py）
   import {
@@ -2037,6 +2038,78 @@ import { getLogger } from "../core/logger.ts";
     }
   }
 
+  /* ================= 任意 CSS 颜色 → RGB / hex（2026-12-01 Neo 适配） =================
+   *
+   * 为什么需要：Neo 的 `--b3-theme-primary` 经计算是 `oklch(0.547 0.14 22.87)`，
+   * 而 `--b3-theme-background` 是 `oklch(from #d55a5a calc(…) h)` —— 都不是 hex。
+   * 只认 hex 的老代码（hexToRgba / hexToHsl）在这类主题下静默失效：
+   *   · 选区色 / 搜索高亮 → 回落默认蓝
+   *   · 「跟随主题 + 强制明暗」→ 适配整段跳过
+   *
+   * 解析链：纯函数（hex/rgb/hsl）→ canvas 采样（oklch / color() / 相对颜色）。
+   * canvas 是唯一可信的 oklch→sRGB 通道：手写换算要处理色域映射，容易算错。
+   */
+
+  /** 用 1×1 canvas 把任意颜色采样成 RGB；浏览器不认识的颜色返回 null */
+  function sampleCssColorToRgb(color: string): RgbTuple | null {
+    const raw = (color || "").trim();
+    if (!raw) return null;
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return null;
+      // 哨兵：浏览器遇到无法解析的颜色会「保持上一个值」。
+      // 用两个不同哨兵各试一次 —— 只有两次都没变化才判定为「解析不了」，
+      // 这样即使颜色本身刚好等于第一个哨兵（rgb(1,2,3)）也不会误判。
+      ctx.fillStyle = "#010203";
+      ctx.fillStyle = raw;
+      const first = ctx.fillStyle;
+      ctx.fillStyle = "#040506";
+      ctx.fillStyle = raw;
+      const second = ctx.fillStyle;
+      if (first === "#010203" && second === "#040506") return null;
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillRect(0, 0, 1, 1);
+      const d = ctx.getImageData(0, 0, 1, 1).data;
+      return [d[0], d[1], d[2]];
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 把主题变量值转成 `#rrggbb`。
+   *
+   * 先经探针绝对化（`oklch(from …)` → `oklch(…)`），再采样 ——
+   * canvas 对「相对颜色语法」支持不稳，绝对形式才是安全输入。
+   *
+   * 结果缓存：`buildStyles` 会在每次重排/设置变化时被调用，
+   * 而主题色在一次主题内是稳定的 —— 没必要每次翻页都重建探针 + canvas 采样。
+   */
+  const colorHexCache = new Map<string, string>();
+  function cssColorToHex(raw: string, fallback: string): string {
+    // 关键字不是颜色：探针会给它们一个「继承来的黑」，采样就把书页刷黑了。
+    // （Neo 就把 --b3-protyle-inline-link-color 设成 currentColor，同类坑。）
+    if (/^(currentcolor|inherit|unset|initial|revert|revert-layer|transparent|none|auto)$/i.test(raw.trim())) {
+      return fallback;
+    }
+    const key = `${raw}|${fallback}`;
+    const cached = colorHexCache.get(key);
+    if (cached) return cached;
+    const absolute = resolveSiyuanColor(raw, "").trim();
+    const rgb =
+      parseCssColor(absolute) ??
+      sampleCssColorToRgb(absolute) ??
+      parseCssColor(raw) ??
+      sampleCssColorToRgb(raw);
+    const hex = rgb ? "#" + rgb.map((v) => v.toString(16).padStart(2, "0")).join("") : fallback;
+    if (colorHexCache.size > 64) colorHexCache.clear();
+    colorHexCache.set(key, hex);
+    return hex;
+  }
+
   /**
    * 读思源笔记当前的**编辑器字号**（px）——「字号跟随思源」的数据源。
    *
@@ -2143,61 +2216,29 @@ import { getLogger } from "../core/logger.ts";
   }
 
   /**
-   * 阅读器**配色**解析（2026-10-07 从 themeOf 重写）。
+   * 阅读器**配色**来源。
    *
-   * ⚠️ 本函数**只管配色，不管明暗**。
-   * 此前它兼任两职：`theme === "auto"` 时返回思源的实际背景色 ——
-   * 于是「主题模式 = 跟随」实际上是把**配色也换成了思源配色**，
-   * 用户点一下「跟随」，下面选中的配色就被顶掉了（2026-10-07 用户反馈）。
+   * 2026-12-01 配色固定跟随思源：UI 里删掉了「主题颜色」选择项，`settings.theme`
+   * 在 load 时被无条件归位成 "follow"，所以这里只有一条路径 —— 读宿主当前实际色值
+   * （含 Neo 这类运行时算色的主题）。九档 THEME_PRESETS 数据表保留但不参与取值。
    *
-   * 现在的分工：
-   *   · 本函数 → 配色（选哪份色板 / 自定义取色）
-   *   · 明暗   → `settings.themeMode`（跟随 / 亮 / 暗），由 deriveStyleOutput 合成
-   *   · 配色与目标明暗冲突时（杏仁黄 + 深色）→ deriveStyleOutput 做明暗适配，
-   *     **保留色相**，不换成另一份配色。
+   * ⚠️ 本函数**只管配色，不管明暗**：明暗由 `settings.themeMode`（跟随 / 亮 / 暗）
+   * 决定，交给 deriveStyleOutput 合成。
    *
-   * `followSiyuanPalette` 仅用于「配色也要跟思源走」的场合：
-   * themeMode=auto 且用户从未主动选过配色时（theme 是默认值）。
+   * ⚠️ 取值必须转成 `#rrggbb`（cssColorToHex）：Neo 的这几个变量是
+   * `oklch(from #xxx calc(…) h)`，直接塞进 iframe 虽然能解析，
+   * 但后续 `adaptPresetToMode`（hexToHsl）会因「不是 hex」而整段跳过 ——
+   * 结果就是「跟随 + 强制深色」时配色不转换，浅底被当成深色页。
    */
-  function themeOf(): { bg: string; fg: string; fg2: string } {
-    if (settings.theme === "custom") {
-      return {
-        bg: settings.customBg || "#ffffff",
-        fg: settings.customFg || "#222222",
-        fg2: "inherit",
-      };
-    }
-    return THEME_PRESETS[settings.theme] ?? THEME_PRESETS.light;
-  }
-
-  /**
-   * 是否让**配色**也跟随思源（2026-10-07）。
-   *
-   * 判定：明暗模式为「跟随」**且**配色仍是出厂默认（用户没主动选过）。
-   * 只要用户动过配色（选色板或用取色器），就不再跟随思源配色 ——
-   * 否则「我选的杏仁黄」会在切系统主题时被冲掉。
-   */
-  function followsSiyuanPalette(): boolean {
-    if ((settings.themeMode ?? "auto") !== "auto") return false;
-    const isDefaultColor = !settings.theme || settings.theme === "light";
-    const noCustomPick = !settings.customBg && !settings.customFg;
-    return isDefaultColor && noCustomPick;
-  }
-
-  /** 旧的「跟随思源配色」取值（供 followsSiyuanPalette 命中时使用） */
   function siyuanPaletteOf(): { bg: string; fg: string; fg2: string } {
     const dark = siyuanThemeMode === "dark";
-    if (dark) {
-      return {
-        bg: getSiyuanVar("--b3-theme-background", "#000000"),
-        fg: getSiyuanVar("--b3-theme-on-background", "#e0e0e0"),
-        fg2: getSiyuanVar("--b3-theme-on-surface", "#9aa0a6"),
-      };
-    }
+    const bgFallback = dark ? "#000000" : "#ffffff";
+    const fgFallback = dark ? "#e0e0e0" : "#222222";
+    const fg2Fallback = dark ? "#9aa0a6" : "#888888";
     return {
-      bg: getSiyuanVar("--b3-theme-background", "#ffffff"),
-      fg: getSiyuanVar("--b3-theme-on-background", "#222222"),
-      fg2: getSiyuanVar("--b3-theme-on-surface", "#888888"),
+      bg: cssColorToHex(getSiyuanVar("--b3-theme-background", bgFallback), bgFallback),
+      fg: cssColorToHex(getSiyuanVar("--b3-theme-on-background", fgFallback), fgFallback),
+      fg2: cssColorToHex(getSiyuanVar("--b3-theme-on-surface", fg2Fallback), fg2Fallback),
     };
   }
 
@@ -2210,6 +2251,20 @@ import { getLogger } from "../core/logger.ts";
       return "light";
     }
   }
+
+  /* ================= 配色固定跟随思源（2026-12-01） =================
+   *
+   * 用户要求「主题颜色固定跟随思源笔记主题，把这个设置项去掉」。于是这条链路整个收掉：
+   *  · 配色只有一个来源 —— 宿主当前的 `--b3-theme-*`（见上面 `siyuanPaletteOf()`）；
+   *  · 不再向 `.reader-view` 子树重挂界面令牌（`applyChromePalette` / CHROME_VAR_MAP），
+   *    也不再探测 Neo 状态、挂 `neo-palette-*` 类采样色值（`neo-palette.ts` 与
+   *    `THEME_PRESETS` 的九档数据表保留在仓里，但运行时不再被引用）；
+   *  · 明暗仍是独立维度：`settings.themeMode` 决定把跟随到的颜色适配成深色还是浅色。
+   *
+   * 为什么界面令牌那条链路可以删：它存在的唯一理由是「配色 ≠ 宿主色」，那时工具栏/抽屉
+   * 若不跟着改就会出现「书页米黄、工具栏还是思源原色」。配色恒等于宿主色时，界面直接
+   * 继承宿主令牌就是正确答案，再挂一遍只是多余的覆盖。
+   */
 
   /** 已同步进 theme-bridge iframe 注册表的内容 iframe 集合（差量同步用） */
   let contentIframes: Set<HTMLIFrameElement> = new Set();
@@ -2365,7 +2420,7 @@ import { getLogger } from "../core/logger.ts";
     palette: { bg: string; fg: string; fg2: string };
     output: ReturnType<typeof deriveStyleOutput>;
   } {
-    const palette = followsSiyuanPalette() ? siyuanPaletteOf() : themeOf();
+    const palette = siyuanPaletteOf();
     const output = deriveStyleOutput(
       settings,
       palette,
@@ -2513,11 +2568,20 @@ import { getLogger } from "../core/logger.ts";
     );
   }
 
+  /**
+   * 注入 iframe 的「思源调色板」（`--b3-*` 桥接）。
+   *
+   * 2026-12-01 配色固定跟随思源 ⇒ 原样抓宿主即可；强调色（primary / link / error）
+   * 同样来自宿主，那是品牌色与可点击线索。
+   */
+  function readerVarsOf() {
+    return captureSiyuanThemeVars(getSiyuanVar, resolveSiyuanColor, sampleCssColorToRgb);
+  }
+
   function buildStyles(eff: ReaderSettings = settings) {
     // 2026-10-07：配色与明暗解耦（详见 resolvePalette）。
-    //   · 配色 = 用户选的那份（themeOf）
+    //   · 配色 = 宿主当前色（2026-12-01 起固定跟随思源）
     //   · 明暗 = settings.themeMode；auto 时看思源实际深浅
-    //   · 仅当「配色也是出厂默认且明暗跟随」时，才整体沿用思源配色（保持旧开箱体验）
     const { palette: t } = resolvePalette();
     // 2026-09-29 设置整合：lineWidth 三档已删（与「页宽模式」重叠）。书页左右留白统一由
     // layoutMarginStyles（widthPct/widthMode）管理；此处恒用标准正文 padding（签名不变）。
@@ -2527,7 +2591,9 @@ import { getLogger } from "../core/logger.ts";
     const { fontFaceCss, fontFamilyStack } = buildFontInjection();
     // 2026-08-30 思源化：在父文档抓取思源调色板，经 :root 桥接注入阅读器 iframe，
     // 使 link/code/quote/译文块等样式能跟随思源外观（CSS 变量不跨 iframe 继承，必须显式抓取+注入）。
-    const siyuanVars = captureSiyuanThemeVars(getSiyuanVar, resolveSiyuanColor);
+    // 2026-12-01：第三个参数是 oklch 兜底采样 —— Neo 的 --b3-theme-primary 不是 hex，
+    // 不传它，选区色与搜索高亮会静默回落成默认蓝。
+    const siyuanVars = readerVarsOf();
     return buildReaderStyles(
       // 2026-11-20：autoTypography 开启时传入的是派生副本（eff），不写回 store
       { ...eff, sideMarginPx: eff.layout.followSiyuanMargin ? siyuanSideMarginPx : null },
@@ -2593,7 +2659,7 @@ import { getLogger } from "../core/logger.ts";
     // 注入 iframe 的 body padding 会被其内联样式覆盖（旧「点击没反应」的真根因），
     // 换算见 paginator.js #beforeRender 的 reword 段；随后 forceRelayout 重排生效。
     if (view?.renderer?.style) {
-      const pct = Math.min(100, Math.max(50, eff.layout.widthPct ?? 75));
+      const pct = Math.min(100, Math.max(50, eff.layout.widthPct ?? 80));
       /* ============================================================
        * 页宽模式（2026-10-08 语义修正，对标 Readest `getMaxInlineSize`）
        * ------------------------------------------------------------
@@ -2742,13 +2808,10 @@ import { getLogger } from "../core/logger.ts";
    */
   function bridgeThemeTransition() {
     if (!container || isDestroyed) return;
-    // 只在「配色跟随思源」时才需要桥接：用户手动选了配色时，
-    // 切思源主题不影响书页（明暗由 settings.themeMode 决定），不会闪。
-    if (!followsSiyuanPalette()) return;
     try {
       const old = deriveStyleOutput(
         settings,
-        themeOf(),
+        siyuanPaletteOf(),
         LINE_WIDTH_PRESETS.normal,
         !isSiyuanDark(),
       ).bg;
@@ -5041,7 +5104,6 @@ import { getLogger } from "../core/logger.ts";
     showMoreMenu = false;
     if (!showSearch) toggleSearch();
   }
-
   /* ================= 2026-11-05 P0：AI 阅读助手 ================= */
 
   /** 打开助手时收起两栏（面板常驻、不需要顶栏锚点，两条浮层会抢视觉高度）。 */
@@ -6581,11 +6643,6 @@ import { getLogger } from "../core/logger.ts";
     toggleChrome();
   }
 
-  function onSetTheme(key: string) {
-    settings = settingsStore.update({ theme: key as ReaderTheme });
-    applyStyles();
-  }
-
   /** 跟随思源文档边距：读取宿主 .protyle-wysiwyg 的水平 padding，作为阅读器左右边距 */
   function applySiyuanDocMargin() {
     if (!settings.layout.followSiyuanMargin) {
@@ -7503,35 +7560,7 @@ import { getLogger } from "../core/logger.ts";
 
   /* 笔记插入相关函数已移除（2026-08-25） */
 
-  function setCustomColor(kind: "customFg" | "customBg", value: string) {
-    settings = settingsStore.update({ [kind]: value } as any);
-    if (settings.theme !== "custom") {
-      settings = settingsStore.update({ theme: "custom" });
-    }
-    applyStyles();
-  }
-
-  function swatchStyle(bg: string): string {
-    return `background:${bg}`;
-  }
-
-  function onCustomColor(kind: "customFg" | "customBg", e: Event) {
-    setCustomColor(kind, (e.target as HTMLInputElement).value);
-  }
-
-  // 2026-08-27 晚（P2.3 自定义背景图）：URL 输入实时预览
-  function onCustomBgImage(e: Event) {
-    const url = (e.target as HTMLInputElement).value.trim();
-    settings = settingsStore.update({ theme: "custom", customBgImage: url || undefined } as any);
-    applyStyles();
-  }
-
-  function clearCustomBgImage() {
-    const input = document.querySelector<HTMLInputElement>(".reader-text-input");
-    if (input) input.value = "";
-    settings = settingsStore.update({ customBgImage: undefined } as any);
-    applyStyles();
-  }
+  /* 2026-12-01：自定义取色随色板收敛一并移除（用户要求只留跟随 + Neo 三套） */
 
   /* ================= 字体 ================= */
 
@@ -7838,9 +7867,20 @@ import { getLogger } from "../core/logger.ts";
     // 2026-10-12 P1-§6.4 窄屏兜底：可读区放不下主栏的留白预留时置 true，
     // CSS 按内容排布。与 closing 一样是 optional —— 打开工具栏的字面量不写它即为 false。
     narrow?: boolean;
+    // 2026-12-01 小啾啾：尾巴在**卡片内**的落点（px）。optional —— 没有锚点的兜底分支
+    // 不写它，CSS 退回 50%（容器正中）。见 selTailInCard 的说明。
+    tailX?: number;
+    tailY?: number;
   }
 
   let selToolbar: SelToolbarState = { visible: false, x: 0, y: 0, text: "", mode: "create", editingId: null, place: "above", annId: null, annCfi: null, annStyle: null, annColor: null };
+  // 定位样式必须整串拼好再交给模板（同 dictPopupStyle 的教训）：Svelte 会把紧跟在声明值
+  // 后面的动态段并进上一条，编译出 setProperty("top","432px; --sel-tail-x:18px") 这种
+  // 非法值 —— 浏览器整条丢弃，工具栏直接回到 left:0/top:0。
+  $: selToolbarStyle =
+    `left:${selToolbar.x}px; top:${selToolbar.y}px` +
+    (selToolbar.tailX != null ? `; --sel-tail-x:${selToolbar.tailX}px` : "") +
+    (selToolbar.tailY != null ? `; --sel-tail-y:${selToolbar.tailY}px` : "");
   // 工具栏 DOM 引用（用于实测高度，替代写死的 44px）+ 实测高度缓存。
   // 首帧用默认 TOOLBAR_BAR_ONLY_H 兜底，渲染后实测并缓存，后续翻面判断用真实高度，避免高处选区被裁切。
   let selToolbarEl: HTMLElement | null = null;
@@ -8873,6 +8913,33 @@ import { getLogger } from "../core/logger.ts";
     return null;
   }
 
+  /**
+   * 2026-12-01 小啾啾：算尾巴落在卡片**内部**哪个位置（卡片坐标，px）。
+   *
+   * ## 为什么不能像旧三角那样写死 left:50%
+   * 容器中心要先过 `clampX` 夹进内容区（选区靠边、或 Dock 挤窄时夹得更多）。
+   * 夹完之后「卡片正中」早就不对着选区了，居中的尖角于是指着空白 —— 尾巴反而误导。
+   *
+   * ## 算法（与词典卡 placeHoverDictPopup 的尾巴同款）
+   * 拿**夹取前**的选区中心换算成卡片内偏移，再夹在 `[SEL_TAIL_MIN, 卡长-SEL_TAIL_MIN]`：
+   * 被夹走的是卡片，尖角始终指回选区；贴到极限时它停在距卡角 18px 处，不会脱出卡体。
+   *
+   * ## 方位
+   * above/below 尖角在卡片的下/上沿 ⇒ 只算横向 tailX。
+   * left/right  尖角在卡片的右/左沿、容器垂直居中 ⇒ 只算纵向 tailY。
+   */
+  const SEL_TAIL_MIN = 18;
+  function selTailInCard(
+    anchor: SelRect, c: { x: number; y: number }, place: ToolbarPlace, w: number, h: number,
+  ): { tailX?: number; tailY?: number } {
+    if (!(w > 0) || !(h > 0)) return {};
+    const raw = toContainerCoords((anchor.left + anchor.right) / 2, (anchor.top + anchor.bottom) / 2);
+    const inside = (v: number, len: number) =>
+      Math.round(Math.min(Math.max(v, SEL_TAIL_MIN), Math.max(SEL_TAIL_MIN, len - SEL_TAIL_MIN)));
+    if (place === "left" || place === "right") return { tailY: inside(raw.y - (c.y - h / 2), h) };
+    return { tailX: inside(raw.x - (c.x - w / 2), w) };
+  }
+
   /** 将划词工具栏定位到指定视口矩形上方/下方（微信读书风格）。
    *  - 坐标契约：rect 为视口坐标（create 路径来自 readReaderSelection，edit 路径来自
    *    onShowAnnotation 已加 iframe 帧偏移），统一经 toContainerCoords 转换为 .reader-view
@@ -9046,9 +9113,11 @@ import { getLogger } from "../core/logger.ts";
     // ★ 2026-08-29 四向避让：算最佳方向 + 锚点，绝不压住选中文本。
     const { place, anchorX, anchorY } = toolbarPlacement(rect, effH, effW, navBottom, bottomTop, bounds.left, bounds.right, gap);
     const c = toContainerCoords(anchorX, anchorY);
+    // 首帧先用估计尺寸算尾巴，fixToolbarPlacement 拿到实测宽高后会再校正一次。
+    const tail = selTailInCard(rect, c, place, effW, effH);
     // 新工具栏要开 → 收起动画作废（字面量本身也清掉 closing，这里连计时器一起摘）。
     cancelSelToolbarOut();
-    selToolbar = { visible: true, x: c.x, y: c.y, text, mode, editingId, place, narrow: selToolbarNarrow(bounds), annId: null, annCfi: null, annStyle: null, annColor: null };
+    selToolbar = { visible: true, x: c.x, y: c.y, text, mode, editingId, place, narrow: selToolbarNarrow(bounds), tailX: tail.tailX, tailY: tail.tailY, annId: null, annCfi: null, annStyle: null, annColor: null };
     if (DEBUG_READER) {
       console.log("[REword][pos] positionToolbarAbove", {
         mode, editingId,
@@ -9632,12 +9701,16 @@ import { getLogger } from "../core/logger.ts";
         newPlace = place;
       }
       const c = toContainerCoords(anchorX, anchorY);
+      // 尾巴用**实测**宽高重算：上面 clampX 夹过之后 c.x 已经不是选区中心了，
+      // 尖角必须按夹取前的 midX/selCenterY 落回卡片里（见 selTailInCard）。
+      const tail = selTailInCard(rect, c, newPlace, w, h);
       // 2026-10-13 P2-7：位置/朝向/宽度态都没变就跳过重赋值——每次赋值都触发 Svelte
       // 更新与样式重算，转场连拍（create→edit + 本函数实测校正）时属无谓重排。
       // 同一套确定性输入（rect/place/bounds）算出的容器坐标逐位相等，不会误跳过。
       const narrowNext = selToolbarNarrow(bounds);
-      if (c.x !== selToolbar.x || c.y !== selToolbar.y || newPlace !== selToolbar.place || narrowNext !== selToolbar.narrow) {
-        selToolbar = { ...selToolbar, x: c.x, y: c.y, place: newPlace, narrow: narrowNext };
+      if (c.x !== selToolbar.x || c.y !== selToolbar.y || newPlace !== selToolbar.place || narrowNext !== selToolbar.narrow
+        || tail.tailX !== selToolbar.tailX || tail.tailY !== selToolbar.tailY) {
+        selToolbar = { ...selToolbar, x: c.x, y: c.y, place: newPlace, narrow: narrowNext, tailX: tail.tailX, tailY: tail.tailY };
       }
       if (DEBUG_READER) {
         void tick().then(() => {
@@ -9823,6 +9896,7 @@ import { getLogger } from "../core/logger.ts";
       anchorY = anchorY + stripH / 2;
     }
     const c = toContainerCoords(anchorX, anchorY);
+    const tail = selTailInCard(fallbackRect, c, place, effW, effH);
     cancelSelToolbarOut(); // 转场/直接开 edit 态 → 收起动画作废
     selToolbar = {
       visible: true, x: c.x, y: c.y,
@@ -9830,6 +9904,7 @@ import { getLogger } from "../core/logger.ts";
       editingId: rec.id, place,
       annId: rec.id, annCfi: rec.cfi, annStyle: style, annColor: color,
       narrow: selToolbarNarrow(bounds),
+      tailX: tail.tailX, tailY: tail.tailY,
     };
     // 渲染后实测校正，确保不压选区
     void fixToolbarPlacement(fallbackRect, gap);
@@ -15068,6 +15143,10 @@ import { getLogger } from "../core/logger.ts";
       // 先用「旧明暗」上过桥接色，等新样式落地再平滑过渡（见 bridgeThemeTransition）。
       bridgeThemeTransition();
       siyuanThemeMode = detectSiyuanTheme();
+      // 2026-12-01：宿主换主题/换配色 → 颜色解析缓存作废。
+      // 单靠 raw 字符串作 key 不够稳（Neo 的取值是 oklch 表达式，换配色后可能形态相同），
+      // 这里直接清空，保证「跟随主题」不会拿着一份旧色值不撒手。
+      colorHexCache.clear();
       applyStyles();
     });
     // 2026-08-28：初始化连续朗读控制器
@@ -16154,7 +16233,11 @@ import { getLogger } from "../core/logger.ts";
       initialTab={settingsInitialTab}
       initialSub={settingsInitialSub}
       {settings}
-      extra={{ tts: ttsCfg, readerMode, autoTypographySummary, getBookMeta: () => (bookId ? store.get(bookId) : undefined) }}
+      extra={{ tts: ttsCfg, readerMode, autoTypographySummary, getBookMeta: () => (bookId ? store.get(bookId) : undefined),
+        // 2026-12-01：预设卡要按真实窗口宽度算「每行字数」。
+        // 与 resolveAutoTypography 用同一个测量目标（stage 优先，退到 view 根），
+        // 保证面板上显示的字数与自动版式推导看到的是同一块地方。
+        containerWidthPx: Math.round((readerStageEl ?? readerViewEl)?.clientWidth ?? 0) }}
       {readerMode}
       dictManager={dictManagerRef}
       translateHost={translateHostRef}
@@ -16385,7 +16468,7 @@ import { getLogger } from "../core/logger.ts";
        bind:this={selStripEl} 供实测样式行真实高度（定位避让用）；样式行只在 edit 态渲染，
        create 态为 null，读取处一律判空回退。 -->
   {#if selToolbar.visible}
-    <div class="reader-sel-toolbar" data-dismiss-ignore bind:this={selToolbarEl} class:place-above={selToolbar.place==='above'} class:place-below={selToolbar.place==='below'} class:place-left={selToolbar.place==='left'} class:place-right={selToolbar.place==='right'} class:closing={selToolbar.closing} class:narrow={selToolbar.narrow} style="left:{selToolbar.x}px;top:{selToolbar.y}px">
+    <div class="reader-sel-toolbar" data-dismiss-ignore bind:this={selToolbarEl} class:place-above={selToolbar.place==='above'} class:place-below={selToolbar.place==='below'} class:place-left={selToolbar.place==='left'} class:place-right={selToolbar.place==='right'} class:closing={selToolbar.closing} class:narrow={selToolbar.narrow} style={selToolbarStyle}>
       <!-- 主栏：图标 + 标签，恒深色，始终显示 -->
       <div class="reader-sel-main">
         {#if selToolbar.mode === "edit"}
@@ -17584,41 +17667,52 @@ import { getLogger } from "../core/logger.ts";
   .reader-sel-toolbar.place-right .reader-sel-main {
     transform-origin: center center;
   }
-  /* 小三角：指向选区。默认（above）= 容器底边朝下；place-below 翻到顶边朝上。 */
+  /* 小啾啾（2026-12-01）：指向选区的尾巴。
+     旧版是 border 三角形：① 实色无描边，卡片那圈 1px 描边到它这里断开；② 横向写死
+     left:50%，而容器中心会被 clampX 夹进内容区 —— 夹完之后居中的尖角指着的是空白。
+     现在换成与词典卡/AI 浮卡同款的「旋转 45° 方块 + 两条描边」：方块中心压在卡片边线上，
+     z-index:-1 让靠卡片内的半个被卡片盖住（工具栏容器自身是层叠上下文，不会钻到正文背后），
+     露出来的只有指向选区的那个尖；横向/纵向落点由 JS 写进 --sel-tail-x / --sel-tail-y。
+     四向各自只留「朝向选区那一个角」的两条边：rotate(45deg) 后 上=TL、右=TR、下=BR、左=BL。 */
   .reader-sel-toolbar::after {
     content: "";
     position: absolute;
-    left: 50%;
-    transform: translateX(-50%);
-    width: 0; height: 0;
-    border-left: 7px solid transparent;
-    border-right: 7px solid transparent;
-    border-top: 7px solid var(--rwd-pop-bg);
-    bottom: -8px;
+    z-index: -1;
+    width: 10px; height: 10px;
+    background: var(--rwd-pop-bg);
     pointer-events: none;
   }
+  /* above（默认）：尖角在容器底边、朝下指选区 */
+  .reader-sel-toolbar.place-above::after {
+    left: var(--sel-tail-x, 50%);
+    bottom: -5px;
+    border-right: 1px solid var(--rwd-pop-border);
+    border-bottom: 1px solid var(--rwd-pop-border);
+    transform: translateX(-50%) rotate(45deg);
+  }
+  /* below：尖角翻到容器顶边、朝上指 */
   .reader-sel-toolbar.place-below::after {
-    top: -7px; bottom: auto;
-    border-top: none;
-    border-bottom: 7px solid var(--rwd-pop-bg);
+    left: var(--sel-tail-x, 50%);
+    top: -5px;
+    border-top: 1px solid var(--rwd-pop-border);
+    border-left: 1px solid var(--rwd-pop-border);
+    transform: translateX(-50%) rotate(45deg);
   }
-  /* 左置：小三角在右边缘、朝右指向选区 */
+  /* 左置：尖角在容器右边缘、朝右指（纵向落点跟选区中心） */
   .reader-sel-toolbar.place-left::after {
-    left: auto; right: -7px; top: 50%; bottom: auto;
-    transform: translateY(-50%);
-    border-top: 7px solid transparent;
-    border-bottom: 7px solid transparent;
-    border-left: 7px solid var(--rwd-pop-bg);
-    border-right: none;
+    left: auto; right: -5px;
+    top: var(--sel-tail-y, 50%);
+    border-top: 1px solid var(--rwd-pop-border);
+    border-right: 1px solid var(--rwd-pop-border);
+    transform: translateY(-50%) rotate(45deg);
   }
-  /* 右置：小三角在左边缘、朝左指向选区 */
+  /* 右置：尖角在容器左边缘、朝左指 */
   .reader-sel-toolbar.place-right::after {
-    left: -7px; right: auto; top: 50%; bottom: auto;
-    transform: translateY(-50%);
-    border-top: 7px solid transparent;
-    border-bottom: 7px solid transparent;
-    border-right: 7px solid var(--rwd-pop-bg);
-    border-left: none;
+    left: -5px; right: auto;
+    top: var(--sel-tail-y, 50%);
+    border-bottom: 1px solid var(--rwd-pop-border);
+    border-left: 1px solid var(--rwd-pop-border);
+    transform: translateY(-50%) rotate(45deg);
   }
 
   /* 主栏：微信读书式「图标 + 标签」恒深色横条（2026-10-11）
@@ -21099,34 +21193,9 @@ import { getLogger } from "../core/logger.ts";
     border-color: transparent;
     color: #fff;
   }
-  .reader-theme-grid {
-    display: grid;
-    grid-template-columns: repeat(5, 1fr);
-    gap: 4px;
-  }
-  .reader-theme-swatch {
-    background: none;
-    border: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.15));
-    border-radius: 6px;
-    padding: 3px 2px;
-    cursor: pointer;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 2px;
-  }
-  .reader-swatch-dot {
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    border: 1px solid rgba(0, 0, 0, 0.12);
-    display: inline-block;
-  }
-  .reader-swatch-label {
-    font-size: 10px;
-    color: var(--b3-theme-on-background, #333);
-    line-height: 1;
-  }
+  /* 2026-12-01 删除：旧「配色小条」残留的 .reader-theme-grid / .reader-theme-swatch /
+     .reader-swatch-dot / .reader-swatch-label —— markup 里早已没有这些类，
+     而这条 repeat(5, 1fr) 在样式表更靠后的位置，把上面配色浮层的 2 列网格盖成了 5 列。 */
 
   .reader-bottom-bar {
     display: flex;

@@ -26,7 +26,9 @@ import { extractEpubMetaRemote } from "./epub-meta-remote.ts";
 import {
   parseBookRef, bookRefUrl, bookRefExt, bookRefName, bookRefKey, isSupportedRef,
 } from "./book-ref.ts";
-import { loadRefBlob } from "./book-ref-load.ts";
+import { loadRefBlob, localRefExists } from "./book-ref-load.ts";
+// 本机路径引用（local）用 stat 预检：不读文件内容也能判断「在不在 / 多大」
+import { statSync } from "../core/shims/fs.ts";
 import { listDirNames } from "./file-probe.ts";
 
 /*
@@ -346,7 +348,13 @@ export class BookshelfStore {
     for (const b of this.books) {
       // 引用式书源没有本地副本，`fileExists("")` 必然为 false ⇒ 直接跳过，
       // 改由真正打开失败时标 missing（远端可用性只能靠实际访问判断）
-      if (b.src) continue;
+      if (b.src) {
+        // 例外：本机路径引用在桌面端能同步探测（fs.existsSync 很便宜），
+        // 文件被移走/删除时书架立刻显示「已丢失」，不必等用户点开才发现。
+        // 移动端探测恒 false（无 fs），一律跳过留给打开时判定。
+        if (b.src.kind === "local" && !isMobile() && !localRefExists(b.src.uri)) next.add(b.id);
+        continue;
+      }
       if ((await this.fileExists(b.path)) === false) next.add(b.id);
     }
     // 探测期间有导入/删除/成功读文件：结果可能已过期，丢弃
@@ -690,7 +698,28 @@ export class BookshelfStore {
     let size = 0;
 
     const url = bookRefUrl(ref);
-    if (url) {
+    if (ref.kind === "local") {
+      /**
+       * 本机绝对路径（2026-12-01）：先 stat 确认在位 —— 移动端 fs shim 的
+       * statSync 安全返回是 isFile()=false、size 0，正好在这里变成一句人话报错，
+       * 不会建出一条永远打不开的死记录。
+       */
+      const st = statSync(ref.uri);
+      if (!st || typeof st.isFile !== "function" || !st.isFile() || !st.size) {
+        throw new Error("找不到这个文件（可能已被移动或删除），请重新选择");
+      }
+      size = st.size;
+      if (ext === "epub") {
+        const blob = await loadRefBlob(ref.uri, "local");
+        if (!blob) throw new Error("文件读不出来（当前环境没有文件读取权限）");
+        const meta = await this.extractEpubMeta(new File([blob], name, { type: "application/epub+zip" }));
+        title = meta.title;
+        author = meta.author;
+        language = meta.language;
+        identifier = meta.identifier;
+        coverBlob = meta.cover;
+      }
+    } else if (url) {
       // 先探大小（HEAD / Range 0-0）：失败说明引用不可达，直接报错而不是建一条死记录
       const { RangeZip } = await import("./zip-range.ts");
       size = await RangeZip.probeSize(url);

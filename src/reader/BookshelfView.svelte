@@ -8,7 +8,9 @@
   // 2026-10-24 移动端适配 Phase 1/3：响应式视口状态（根节点状态类 + 手机端交互分支）
   import { viewport, isPhoneBreakpoint } from "../core/viewport-store.ts";
   // 2026-11-15：触屏设备判定 —— 决定是否启用 HTML5 拖拽（见下方 touchUI 注释）
-  import { isTouchDevice } from "../core/env.ts";
+  import { isTouchDevice, isMobile } from "../core/env.ts";
+  // 2026-12-01：链接导入要拿 File 的本机绝对路径（Electron webUtils，仅桌面端）
+  import { nodeObj } from "../core/shims/lazy-node.ts";
   // 2026-11-19 动画：首帧判断手机断点用（常驻侧栏不能再靠 onMount 事后收）
   import { BREAKPOINTS, viewportWidth } from "../core/responsive.ts";
   import type {
@@ -116,8 +118,10 @@
         // 2026-11-22 浏览器实测：390px 屏顶栏 scrollWidth 442，「导入」被裁掉 42px。
         // 与上面 4 个入口同理收进 ⋯；header 里的按钮只在手机档隐藏，fileInput 仍复用。
         { label: t("导入书架"), icon: SEL_ICONS.add, onClick: () => fileInput?.click() },
-        // 2026-11-25 C 期：引用式导入（只存指针，不复制文件）
-        { label: t("引用导入…"), icon: SEL_ICONS.cloudFile, onClick: () => (refDialogOpen = true) },
+        // 2026-12-01：原「引用导入…」降级为「粘贴链接导入」——
+        // 主路径已改成「导入 → 复制/链接二选一」，这里只给网络直链和
+        // 工作区路径留个兜底入口，不再让普通用户面对一个空路径框。
+        { label: t("粘贴链接导入…"), icon: SEL_ICONS.cloudFile, onClick: () => (refDialogOpen = true) },
       ],
     };
   }
@@ -664,7 +668,11 @@
 
   // 分组管理弹窗
   let groupDialogOpen = false;
-  /* 2026-11-25 C 期：引用式导入（只存指针，不复制文件） */
+  /* 2026-12-01：导入方式选择（复制导入 / 链接导入）—— 选完文件后弹这个 */
+  let pendingFiles: File[] = [];
+  let importModeOpen = false;
+  let linkBusy = false;
+  /* 2026-11-25 C 期：粘贴链接/路径导入（原「引用导入」，现在只做兜底入口） */
   let refDialogOpen = false;
   let refInput = "";
   let refBusy = false;
@@ -808,10 +816,107 @@
     }
   }
 
+  /**
+   * 选完文件 → 先问「复制导入 / 链接导入」（2026-12-01，对齐思阅的双入口）。
+   *
+   * 为什么不再直接导入：复制导入会给每本书再存一份副本（磁盘 ×2、同步 ×2），
+   * 而用户的书本来就在本机某个目录里；直接导入等于替用户做了这个决定。
+   * 顺带解决了原来「引用导入」要求用户自己填 `assets/books/书名.epub` 的毛病 ——
+   * 路径由文件选择器给，用户只需要点一下。
+   */
   function onFileChosen() {
     const files = fileInput?.files;
     if (!files || !files.length) return;
-    void runImport(Array.from(files));
+    beginImport(Array.from(files));
+  }
+
+  /** 选文件 / 拖文件共用：校验扩展名 → 弹「复制导入 / 链接导入」 */
+  function beginImport(files: File[]) {
+    const list: File[] = [];
+    let unsupported = 0;
+    for (const f of files) {
+      if (isSupportedBookFile(f.name)) list.push(f);
+      else unsupported++;
+    }
+    if (unsupported) showToast(t("跳过 {n} 个不支持的文件", { n: unsupported }));
+    if (!list.length) {
+      if (fileInput) fileInput.value = "";
+      return;
+    }
+    pendingFiles = list;
+    importModeOpen = true;
+  }
+
+  /** 关闭方式选择：连 fileInput 一起清空，否则重选同一个文件不触发 change */
+  function closeImportMode() {
+    importModeOpen = false;
+    pendingFiles = [];
+    linkBusy = false;
+    if (fileInput) fileInput.value = "";
+  }
+
+  /** 复制导入：走原来的上传流程（副本进 public/<插件>/books） */
+  function doCopyImport() {
+    const files = pendingFiles;
+    importModeOpen = false;
+    pendingFiles = [];
+    void runImport(files);
+  }
+
+  /**
+   * File → 本机绝对路径。
+   *
+   * Electron 32 起移除了 `File.path`，官方替代是 `webUtils.getPathForFile`
+   * （渲染进程 `require("electron")` 可取）；再兜一层旧版 `.path`。
+   * 纯浏览器 / 移动端两者都没有 ⇒ 返回空串，由调用方给「请用复制导入」。
+   */
+  function localPathOf(file: File): string {
+    const legacy = (file as unknown as { path?: string }).path;
+    if (typeof legacy === "string" && legacy) return legacy;
+    try {
+      const wu = nodeObj("electron")?.webUtils;
+      const p = wu && typeof wu.getPathForFile === "function" ? wu.getPathForFile(file) : "";
+      if (typeof p === "string") return p;
+    } catch {
+      /* 无 Node 运行时（移动端 / 浏览器），走下面的空串 */
+    }
+    return "";
+  }
+
+  /** 链接导入：书架只记绝对路径，文件留在原处（不复制、不占同步） */
+  async function doLinkImport() {
+    const files = pendingFiles;
+    if (!files.length || linkBusy) return;
+    linkBusy = true;
+    let ok = 0;
+    let dup = 0;
+    const failed: string[] = [];
+    for (const f of files) {
+      const p = localPathOf(f);
+      if (!p) {
+        failed.push(f.name + t("：当前环境拿不到文件路径"));
+        continue;
+      }
+      try {
+        const meta = await store.importByRef(p);
+        if (meta) ok++;
+        else dup++;
+      } catch (e: any) {
+        failed.push(f.name + "：" + (e?.message || String(e)));
+      }
+    }
+    linkBusy = false;
+    closeImportMode();
+    await refresh();
+    const parts: string[] = [];
+    if (ok > 0) parts.push(t("已链接 {n} 本", { n: ok }));
+    if (dup > 0) parts.push(t("跳过重复 {n} 本", { n: dup }));
+    if (failed.length) {
+      parts.push(t("失败 {n} 本", { n: failed.length }));
+      showToast(parts.join(t("，")) + " · " + failed[0]);
+    } else if (parts.length) {
+      showToast(parts.join(t("，")));
+    }
   }
 
   /**
@@ -838,7 +943,7 @@
       refDialogOpen = false;
       refInput = "";
       await refresh();
-      showToast(t("已引用《{title}》", { title: meta.title }));
+      showToast(t("已添加《{title}》", { title: meta.title }));
     } catch (e: any) {
       refError = e?.message || String(e);
     } finally {
@@ -881,7 +986,8 @@
     const files = e.dataTransfer?.files;
     if (files && files.length) {
       e.preventDefault();
-      void runImport(Array.from(files));
+      // 2026-12-01：拖进来的文件同样先问「复制 / 链接」，不替用户决定占双份磁盘
+      beginImport(Array.from(files));
     }
   }
 
@@ -1696,14 +1802,6 @@
       on:click={openHeaderOverflow}
     ><span class="reword-shelf-ico reword-shelf-ico--btn"><svg viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.more}</svg></span></button>
     <button
-      class="bookshelf-import-btn shelf-hdr-ref"
-      title={t("引用导入：书留在原处，不复制文件")}
-      on:click={() => (refDialogOpen = true)}
-    >
-      <span class="reword-shelf-ico reword-shelf-ico--btn reword-shelf-ico--t">{@html SEL_ICONS.cloudFile}</span>
-      {t("引用")}
-    </button>
-    <button
       class="bookshelf-import-btn"
       disabled={importing}
       on:click={() => fileInput?.click()}
@@ -2442,12 +2540,40 @@
     </div>
   {/if}
 
+  {#if importModeOpen}
+    <div class="edit-mask" on:click|self={() => !linkBusy && closeImportMode()}>
+      <div class="edit-panel import-mode-panel">
+        <div class="edit-title">{t("导入 {n} 个文件", { n: pendingFiles.length })}</div>
+        <div class="import-mode-list">
+          <button class="import-mode-card" disabled={linkBusy} on:click={doCopyImport}>
+            <span class="import-mode-name">{t("复制导入")}</span>
+            <span class="import-mode-desc">{t("复制一份进书库，换设备也能读；会占双份磁盘与同步空间")}</span>
+          </button>
+          <button class="import-mode-card" disabled={linkBusy || isMobile()} on:click={doLinkImport}>
+            <span class="import-mode-name">
+              {t("链接导入")}
+              {#if isMobile()}<span class="import-mode-tag">{t("仅桌面端")}</span>{/if}
+            </span>
+            <span class="import-mode-desc">
+              {isMobile()
+                ? t("手机端读不到本机文件路径，请用复制导入")
+                : t("不复制文件，只记住原文件位置（引用）；文件移动或删除后需要重新指向")}
+            </span>
+          </button>
+        </div>
+        <div class="edit-actions">
+          <button class="import-fail-close" disabled={linkBusy} on:click={closeImportMode}>{t("取消")}</button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
   {#if refDialogOpen}
     <div class="edit-mask" on:click|self={() => !refBusy && (refDialogOpen = false)}>
       <div class="edit-panel ref-panel">
-        <div class="edit-title">{t("引用导入")}</div>
+        <div class="edit-title">{t("粘贴链接导入")}</div>
         <div class="ref-hint">
-          {t("书留在原处，书架只记引用，不复制文件。支持思源资源 assets/…、/data/public/…、http 或 https 直链。")}
+          {t("粘一个 http / https 直链，或工作区内的文件路径。只在知道确切地址时用；平时直接点「导入」选文件更省事。")}
         </div>
         <!-- svelte-ignore a11y-autofocus -->
         <input
@@ -2455,14 +2581,14 @@
           bind:value={refInput}
           autofocus
           disabled={refBusy}
-          placeholder={t("assets/books/书名.epub 或 https 链接")}
+          placeholder={t("https://example.com/book.epub")}
           on:keydown={(e) => e.key === "Enter" && submitRefImport()}
         />
         {#if refError}<div class="ref-error">{refError}</div>{/if}
         <div class="edit-actions">
           <button class="import-fail-close" disabled={refBusy} on:click={() => (refDialogOpen = false)}>{t("取消")}</button>
           <button class="bookshelf-import-btn" disabled={refBusy} on:click={submitRefImport}>
-            {refBusy ? t("读取中…") : t("引用")}
+            {refBusy ? t("读取中…") : t("导入")}
           </button>
         </div>
       </div>
@@ -3474,6 +3600,59 @@
     color: var(--b3-theme-error, #e24b4a);
     word-break: break-all;
   }
+  /* 2026-12-01：导入方式选择（复制导入 / 链接导入） */
+  .import-mode-panel {
+    width: min(400px, 92%);
+  }
+  .import-mode-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .import-mode-card {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    width: 100%;
+    padding: 10px 12px;
+    text-align: left;
+    border-radius: 8px;
+    border: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.12));
+    background: var(--b3-theme-surface, #fff);
+    cursor: pointer;
+    transition: border-color var(--reword-dur-fast, 120ms) var(--reword-ease, ease),
+      background-color var(--reword-dur-fast, 120ms) var(--reword-ease, ease);
+  }
+  .import-mode-card:hover:not(:disabled) {
+    border-color: var(--b3-theme-primary, #4285f4);
+    background: var(--b3-theme-primary-lightest, rgba(66, 133, 244, 0.06));
+  }
+  .import-mode-card:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .import-mode-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--b3-theme-on-surface, #333);
+  }
+  .import-mode-desc {
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--b3-theme-on-surface-light, #888);
+  }
+  .import-mode-tag {
+    padding: 0 5px;
+    font-size: 11px;
+    font-weight: 400;
+    border-radius: 4px;
+    color: var(--b3-theme-on-surface-light, #888);
+    background: var(--b3-theme-background-light, rgba(0, 0, 0, 0.05));
+  }
   .remove-check {
     display: flex;
     align-items: center;
@@ -4022,6 +4201,12 @@
        滑块宽度和位移都按它算；改按钮尺寸时这里要跟着改。 */
     --vt-cell: 28px;
     --vt-gap: 2px;
+    /* 2026-12-01：滑块与图标的层级必须在本控件内部结算。
+       此前只在 `@media (pointer: coarse)` 里给 .shelf-icon-btn 加过
+       position: relative —— 桌面端（指针是 fine）没有这条 ⇒ 绝对定位的
+       ::before 滑块按「定位元素后绘制」盖在两颗图标之上，视觉上就是
+       「实心蓝块里空空如也，看不出选了哪个视图」。 */
+    isolation: isolate;
   }
   .shelf-view-toggle::before {
     content: "";
@@ -4035,6 +4220,13 @@
     transform: translateX(0);
     transition: transform var(--reword-dur-base) var(--reword-ease);
     pointer-events: none;
+    /* 压到按钮下面一层：滑块只负责「底色」，图标永远在上 */
+    z-index: 0;
+  }
+  /* 图标抬到滑块之上（否则滑块是定位元素，会盖住同为普通流内容的图标） */
+  .shelf-view-toggle .shelf-icon-btn {
+    position: relative;
+    z-index: 1;
   }
   .shelf-view-toggle[data-view="list"]::before {
     transform: translateX(calc(var(--vt-cell) + var(--vt-gap)));
@@ -4214,11 +4406,6 @@
   .bookshelf-view.re-phone .bookshelf-header .bookshelf-import-btn,
   .bookshelf-view.re-large-phone .bookshelf-header .bookshelf-import-btn {
     display: none;
-  }
-  /* 引用按钮与导入按钮同档：手机上一并收进 ⋯（它同时带 .bookshelf-import-btn，
-     上面那条已覆盖；这里显式写一遍，防以后有人把 class 换掉） */
-  .shelf-hdr-ref {
-    white-space: nowrap;
   }
   /* 2026-11-19 P2-15：手机档把搜索下限压到 100、排序上限压到 88。
      ⚠️ 2026-11-23 更正：这条**只在 421–480 真能放下一行**（480 时合计 ≈372）。
