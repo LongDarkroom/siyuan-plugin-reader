@@ -16,6 +16,20 @@
 export const ICONS = {
   /* ---- 上下栏 ---- */
   back: '<path d="M15 5l-7 7 7 7"/>',
+  /**
+   * 书架（2026-12-02 左侧功能竖条首枚图标）。
+   *
+   * ⚠️ 必须画成「一架两书 + 右边一本斜靠」：
+   *   第一版画成 3~4 根粗细不一的竖条 + 一条底线，17px 下被读成**柱状图/统计**；
+   *   画成「书柜网格」（矩形 + 横竖分隔）又会像表格。
+   *   斜靠的那本是唯一的辨识特征，删了它这个图标就退回柱状图。
+   *   书身用 fill:currentColor 才不糊（1.75 描边在 17px 下会把书缝糊死）。
+   */
+  shelf:
+    '<path d="M3.8 20.6h16.4"/>' +
+    '<rect x="6.2" y="7.2" width="5.8" height="13.4" rx="1.3" fill="currentColor" stroke="none"/>' +
+    '<rect x="13.6" y="9.6" width="5.4" height="11" rx="1.3" fill="currentColor" stroke="none"' +
+    ' transform="rotate(15 16.3 20.6)"/>',
   toc:
     '<path d="M8.5 6h11M8.5 12h11M8.5 18h11"/>' +
     '<circle cx="4.4" cy="6" r="1.2" fill="currentColor" stroke="none"/>' +

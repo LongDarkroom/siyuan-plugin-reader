@@ -2394,7 +2394,9 @@
           <!-- 2026-10-11 B3：改固定列栅格（demo 的八列模板）。
                表头把列义讲清楚 —— 之前每行都是「·」串起来的散句，列与列对不齐，
                同一屏里找「阅读时长」得逐行扫。 -->
-          <div class="shelf-list">
+          <!-- class:selecting —— 手机档把「色点」那 24px 固定列收成左缘色条（见 CSS），
+               只有多选时才需要那一格放勾选框，靠这个类切回三列栅格。 -->
+          <div class="shelf-list" class:selecting={selectMode}>
             <div class="shelf-lhead" aria-hidden="true">
               <span></span>
               <span class="lh-title">{t("书名")}</span>
@@ -2462,6 +2464,17 @@
                       {#if book.favorite}<span class="row-fav" title={t("收藏")}><span class="reword-shelf-ico reword-shelf-ico--xs reword-shelf-ico--fill">{@html SEL_ICONS.fav}</span></span>{/if}
                     </div>
                     <div class="row-sub">
+                      <!-- 2026-12-02 手机端：状态胶囊从书名行挪到这里（原位 display:none）。
+                           360 屏上它占 50px，书名只剩 120 ⇒ 只显示 7 个字；
+                           挪到第二行后书名拿到整行，且「在读 · 12.8 MB」读起来更像一条状态栏。
+                           桌面/平板不显示这份副本，行为与原来一致。 -->
+                      <button
+                        class="row-status-chip in-sub"
+                        class:reading={(book.status ?? "unread") === "reading"}
+                        class:done={book.status === "finished"}
+                        title={t("点击切换阅读状态")}
+                        on:click={() => cycleStatus(book)}
+                      >{statusLabel(book.status)}</button>
                       <!-- [2026-08-29] P2:组 chip(放最前) -->
                       {#if book.groupId}
                         {@const g = facets.groups.find((x) => x.id === book.groupId)}
@@ -3294,7 +3307,11 @@
   }
   .book-cover {
     position: relative;
-    aspect-ratio: 3 / 4;
+    /* 2026-12-02：3/4 → 2/3。书封的标准比例是 2:3，容器给 3:4 时
+       object-fit: cover 会横向裁掉约 11%，大字封面（Show Your Work、
+       如何阅读一本书）的书名/副标题直接被切掉 —— 手机上两列大封面尤其刺眼。
+       2/3 下常规书封几乎零裁切，卡片只是略高一点。 */
+    aspect-ratio: 2 / 3;
     border-radius: 10px;
     border: none;
     cursor: pointer;
@@ -4433,6 +4450,10 @@
      两条同权重，按文件顺序后者胜 —— 写在前面会被 `.re-phone` 的 1 1 120px 盖回单行。 */
   .bookshelf-view.re-narrow .shelf-toolbar {
     padding: 6px 8px;
+    /* 2026-12-02：第二行两段连体（见下方「两段而不是三块」）——
+       行内不留缝，行间留 8px，否则搜索框和第二行贴在一起。 */
+    row-gap: 8px;
+    column-gap: 0;
   }
   .bookshelf-view.re-narrow .shelf-search {
     /* 100% 的 basis 配 `flex: 1 1` 没用 —— 收缩系数会把它拉回和排序挤一行
@@ -4442,6 +4463,80 @@
   }
   .bookshelf-view.re-narrow .shelf-view-toggle {
     margin-left: auto;
+  }
+  /* 2026-12-02 手机端工具栏：第二行三件控件统一 40px 高。
+     -------------------------------------------------------------
+     手机上工具栏必然折成两行（搜索独占一行，排序 / 升降序 / 画布切换占第二行），
+     但三件原本的高度是 26 / 40 / 44：排序是「浅灰小方块」、升降序是裸图标、
+     画布切换是「带描边的两格」。三种高度 + 三种视觉语言并排，
+     390 真机截图上就是一排高低不齐、松散错位的方块 —— 界面「看着烂」主要烂在这。
+     统一到 40（= 触屏档图标按钮的既有尺寸，不动任何命中区）：
+     ① 排序 select 撑到 40 高，与相邻按钮同高；
+     ② 画布切换外壳 44 → 40（cell 38 + 1px 描边，滑块跟着 38）；
+     ③ 搜索框 26 → 32，加大点按面积。 */
+  .bookshelf-view.re-phone .shelf-search-input,
+  .bookshelf-view.re-large-phone .shelf-search-input {
+    height: 32px;
+    padding: 0 26px;
+  }
+  .bookshelf-view.re-phone .shelf-select,
+  .bookshelf-view.re-large-phone .shelf-select {
+    height: 40px;
+    padding: 0 8px;
+    border-radius: 8px;
+  }
+  .bookshelf-view.re-phone .shelf-view-toggle,
+  .bookshelf-view.re-large-phone .shelf-view-toggle {
+    --vt-cell: 38px;
+    /* 38 + 上下 1px 描边 = 40（content-box，写 40 会变 42） */
+    height: 38px;
+    padding: 0;
+    border-radius: 8px;
+    /* 描边转透明（保留 1px 占位，滑块定位不变）：手机第二行改成
+       「三块同款浅灰胶囊」—— 排序、升降序、视图切换用同一种填充，
+       不再是一个灰方块 + 一个裸图标 + 一个描边框三种语言并排。
+       描边框在这排里显得又细又硬，是「散」的主要来源。 */
+    border-color: transparent;
+    background: var(--b3-list-hover, rgba(0, 0, 0, 0.05));
+  }
+  /* 升降序那颗裸图标也补一块同款底色，和两侧的排序、视图切换成一组。 */
+  .bookshelf-view.re-phone .shelf-toolbar .shelf-icon-btn,
+  .bookshelf-view.re-large-phone .shelf-toolbar .shelf-icon-btn {
+    border-radius: 8px;
+    background: var(--b3-list-hover, rgba(0, 0, 0, 0.05));
+  }
+  /* 外壳 40 = 1px 描边 ×2 + 38px 单元格。按钮必须跟着 cell 缩到 38，
+     否则它是触屏档的 40×40，会把外壳顶到 42 —— 比旁边的搜索框和排序按钮高出 2px，
+     这一排又回到「高低不齐」。命中区由 .shelf-icon-btn::after 的 -2px 扩边兜住（40）。 */
+  .bookshelf-view.re-phone .shelf-view-toggle .shelf-icon-btn,
+  .bookshelf-view.re-large-phone .shelf-view-toggle .shelf-icon-btn {
+    width: var(--vt-cell);
+    height: var(--vt-cell);
+  }
+  /* 外壳去掉 padding 后，滑块的 calc(100% - 2px) 只按内容盒算（38 → 36），
+     比格子矮 2px，蓝块上下各露一条缝。直接按 cell 取高。 */
+  .bookshelf-view.re-phone .shelf-view-toggle::before,
+  .bookshelf-view.re-large-phone .shelf-view-toggle::before {
+    height: var(--vt-cell);
+  }
+  /* 2026-12-02 第二行「两段」而不是「三块」：
+     排序下拉 + 升降序合成一个连体控件（左段 86 + 右段 40，共 126），
+     右侧是视图切换（80）。原本三块各自带 6px 缝、散落在 390 宽的一行里，
+     中间那 190px 空白把三个孤块拉得很远 —— 界面「散」的观感就出在这。
+     连体后第二行只剩两个视觉对象，两端对齐、中间留白成为呼吸而不是断裂。
+     ⚠️ 只对工具栏直接子元素生效：`.shelf-view-toggle` 里面的按钮不能被这条命中，
+     否则两格的分段控件会被拆成两个圆角块。 */
+  .bookshelf-view.re-narrow .shelf-select {
+    border-radius: 8px 0 0 8px;
+  }
+  .bookshelf-view.re-narrow .shelf-toolbar > .shelf-icon-btn {
+    border-radius: 0 8px 8px 0;
+  }
+  /* 手机端没有横向空间容纳八列表头：隐藏后左上角不再挂一个孤零零的「书名」，
+     列表本身就只有「书名 + 操作」两列，这个标签不说明任何事，白占 26px。 */
+  .bookshelf-view.re-phone .shelf-lhead,
+  .bookshelf-view.re-large-phone .shelf-lhead {
+    display: none;
   }
   .bookshelf-view.re-phone .bookshelf-header::-webkit-scrollbar,
   .bookshelf-view.re-large-phone .bookshelf-header::-webkit-scrollbar {
@@ -4488,6 +4583,18 @@
       background: var(--b3-theme-surface, #fff);
     }
   }
+  /* 2026-12-02 手机端降噪：封面右下那颗 ⋯ 去掉毛玻璃 / 描边 / 阴影，降到 70% 不透明度。
+     ① 观感：白圆 + 描边 + 投影在彩色封面上像一张贴纸，3 列小卡片时几乎压住封面一角；
+     ② 性能：每张卡片一个 backdrop-filter: blur(8px)，29 本就是一屏 20+ 个模糊层，
+        滑动时明显掉帧 —— 纯色半透明一模一样的观感，成本几乎为零。 */
+  .bookshelf-view.re-phone .book-cover-wrap .book-more-btn,
+  .bookshelf-view.re-large-phone .book-cover-wrap .book-more-btn {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border-color: transparent;
+    box-shadow: none;
+    opacity: 0.7;
+  }
   .bookshelf-view.re-phone .row-more-btn,
   .bookshelf-view.re-large-phone .row-more-btn {
     min-width: 36px;
@@ -4495,6 +4602,139 @@
     background: none;
     color: var(--b3-theme-on-surface, #555);
     font-size: 18px;
+  }
+  /* ============================================================
+     2026-12-02 手机端列表行「放大」：封面 24×32 → 40×53，
+     书名 13 → 15，行高 53 → 73，副行（分组 · 大小）重新露出来。
+     ------------------------------------------------------------
+     为什么是放大而不是加信息：390 宽下原来一屏塞 12 行、封面只有
+     24px 宽——缩略图认不出是哪本书，书名 13px 在 2x 屏上还要眯眼，
+     等于「一屏看到很多条，却一条都没看清」。列表在手机上不是密集
+     数据表，是「挑下一本读什么」的决策界面：封面要能辨、书名要能读。
+     放大后 9 行，仍然一屏可见，但每条都能直接认出来。
+     ------------------------------------------------------------
+     ⚠️ 三处连带（别只改上面那三个数）：
+     ① 色点那 24px 固定列在手机上等于一条空槽（大部分书没设颜色），
+        改成**贴左缘的 3px 色条**（绝对定位），把 32px 让给书名；
+     ② 多选时那一格要放勾选框，靠 .shelf-list.selecting 切回三列栅格；
+     ③ ⋯ 那颗从 36 收到 34，给书名再腾 2px（≤380 档还会再收封面）。 */
+  .bookshelf-view.re-phone .shelf-list,
+  .bookshelf-view.re-large-phone .shelf-list {
+    padding: 6px 8px;
+  }
+  .bookshelf-view.re-phone .shelf-row,
+  .bookshelf-view.re-large-phone .shelf-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px;
+    /* 左边 10：留给那条 3px 色条，否则色条会压住封面 */
+    padding: 10px 8px 10px 10px;
+  }
+  /* 进度条在手机上一律不显示（原本只在 ≤400 才下线，401–430 又冒出来，
+     跨度 1px 就换一套列结构）。它只有 3px 高、没有百分比也没有标签，
+     62px 换来的信息量不如多两个字书名 —— 状态胶囊的「在读」已经把
+     「这本书读过没读过」讲完了，具体进度进书里看。
+     ⚠️ 不隐藏的话两列栅格里它会变成第三个子元素、被挤到第二行（430 实测行高 120）。 */
+  .bookshelf-view.re-phone .row-pbar,
+  .bookshelf-view.re-large-phone .row-pbar {
+    display: none;
+  }
+  .bookshelf-view.re-phone .shelf-list.selecting .shelf-row,
+  .bookshelf-view.re-large-phone .shelf-list.selecting .shelf-row {
+    grid-template-columns: 22px minmax(0, 1fr) auto;
+    gap: 8px;
+    padding-left: 8px;
+  }
+  .bookshelf-view.re-phone .shelf-row > .row-lead,
+  .bookshelf-view.re-large-phone .shelf-row > .row-lead {
+    position: absolute;
+    left: 0;
+    top: 8px;
+    bottom: 8px;
+    width: 3px;
+  }
+  .bookshelf-view.re-phone .shelf-row > .row-lead .row-color-dot,
+  .bookshelf-view.re-large-phone .shelf-row > .row-lead .row-color-dot {
+    width: 3px;
+    height: auto;
+    /* 父级 align-items:center，这里 stretch 才能吃掉整条 57px */
+    align-self: stretch;
+    border-radius: 0 2px 2px 0;
+    box-shadow: none;
+  }
+  /* 多选态还原成一格：勾选框要能点（3px 宽的槽点不中） */
+  .bookshelf-view.re-phone .shelf-list.selecting .shelf-row > .row-lead,
+  .bookshelf-view.re-large-phone .shelf-list.selecting .shelf-row > .row-lead {
+    position: static;
+    width: auto;
+  }
+  .bookshelf-view.re-phone .row-lead:empty,
+  .bookshelf-view.re-large-phone .row-lead:empty {
+    display: none;
+  }
+  .bookshelf-view.re-phone .row-title-line,
+  .bookshelf-view.re-large-phone .row-title-line {
+    gap: 10px;
+  }
+  .bookshelf-view.re-phone .row-cover,
+  .bookshelf-view.re-large-phone .row-cover {
+    width: 40px;
+    border-radius: 5px;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
+  }
+  .bookshelf-view.re-phone .row-cover-text,
+  .bookshelf-view.re-large-phone .row-cover-text {
+    font-size: 16px;
+  }
+  .bookshelf-view.re-phone .row-titlecol,
+  .bookshelf-view.re-large-phone .row-titlecol {
+    gap: 3px;
+  }
+  .bookshelf-view.re-phone .row-title,
+  .bookshelf-view.re-large-phone .row-title {
+    font-size: 15px;
+    line-height: 1.35;
+  }
+  .bookshelf-view.re-phone .row-status-chip,
+  .bookshelf-view.re-large-phone .row-status-chip {
+    font-size: 11px;
+    padding: 2px 8px 2px 6px;
+  }
+  /* 状态胶囊只在副行出现（手机）；桌面仍留在书名行右侧，两种布局各自一份，互不影响。 */
+  .row-status-chip.in-sub {
+    display: none;
+  }
+  .bookshelf-view.re-phone .row-status-chip.in-sub,
+  .bookshelf-view.re-large-phone .row-status-chip.in-sub {
+    display: inline-flex;
+  }
+  .bookshelf-view.re-phone .row-title-row .row-status-chip,
+  .bookshelf-view.re-large-phone .row-title-row .row-status-chip {
+    display: none;
+  }
+  /* 副行在 ≤480 容器查询里是 display:none（桌面窄栏只保书名），
+     手机上要回来 —— 新行高 73 里放得下第二行，且这一行说明「分组 · 大小」。 */
+  .bookshelf-view.re-phone .row-sub,
+  .bookshelf-view.re-large-phone .row-sub {
+    display: flex;
+    font-size: 12px;
+  }
+  .bookshelf-view.re-phone .row-actions,
+  .bookshelf-view.re-large-phone .row-actions {
+    gap: 8px;
+  }
+  .bookshelf-view.re-phone .row-btn,
+  .bookshelf-view.re-large-phone .row-btn {
+    padding: 7px 13px;
+    font-size: 13px;
+  }
+  .bookshelf-view.re-phone .row-more-btn,
+  .bookshelf-view.re-large-phone .row-more-btn {
+    min-width: 34px;
+  }
+  /* ≤380 窄档：封面再收 4px，把宽度让给书名（360 屏放不下 40px 封面 + 15px 书名
+     同时装下「在读」胶囊和右侧按钮）。 */
+  .bookshelf-view.re-tiny .row-cover {
+    width: 36px;
   }
   /* 拖动中：整块区域显示 col-resize，顺手禁掉选字 */
   .bookshelf-body.side-resizing {

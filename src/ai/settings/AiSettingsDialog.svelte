@@ -33,7 +33,7 @@
     MAX_HISTORY_TURNS,
     type AiPanelPrefs,
   } from "../panel/ai-panel-logic.ts";
-  import { KNOWLEDGE_MIN_CHARS, KNOWLEDGE_MAX_CHARS } from "../panel/ai-knowledge.ts";
+  import { KNOWLEDGE_MIN_CHARS, KNOWLEDGE_MAX_CHARS, type KnowledgeDoc } from "../panel/ai-knowledge.ts";
   import {
     AUTO_RENAME_PROMPT_MAX,
     DEFAULT_AUTO_RENAME_PROMPT,
@@ -45,8 +45,8 @@
   export let prefs: AiPanelPrefs;
   /** 通用对话（无书）：隐藏阅读上下文组 */
   export let general = false;
-  /** 当前书的知识区文档（按书存储，不在本窗口事务里） */
-  export let knowledge: { docId: string; docTitle?: string; notebookName?: string } | null = null;
+  /** 当前书挂载的资料文档（按书存储，不在本窗口事务里） */
+  export let knowledgeDocs: KnowledgeDoc[] = [];
   /** 保存插件设置增量 */
   export let saveSettings: ((patch: any) => Promise<void> | void) | undefined = undefined;
   /** 保存面板偏好（由宿主持久化） */
@@ -55,6 +55,8 @@
   /** 打开文档选择器（会先关掉本窗口） */
   export let onPickKnowledge: (() => void) | undefined = undefined;
   export let onClearKnowledge: (() => void) | undefined = undefined;
+  /** 跳到「笔记」页签管理挂载列表（阅读器内才有；无阅读器时退回本窗口的清除按钮） */
+  export let onManageKnowledge: (() => void) | undefined = undefined;
 
   type GroupId = "model" | "chat" | "context" | "data" | "look";
   interface GroupDef {
@@ -67,7 +69,7 @@
   const GROUPS: GroupDef[] = [
     { id: "model", label: "模型与平台", hint: "地址、密钥与默认模型", icon: "✦" },
     { id: "chat", label: "对话", hint: "发送、字号与思考过程", icon: "✎" },
-    { id: "context", label: "阅读上下文", hint: "正文预算与知识区", icon: "❏" },
+    { id: "context", label: "阅读上下文", hint: "正文预算与资料文档", icon: "❏" },
     { id: "data", label: "会话与数据", hint: "命名、保留与本机数据", icon: "⌘" },
     { id: "look", label: "外观与关于", hint: "皮肤、快捷键与说明", icon: "◐" },
   ];
@@ -911,7 +913,7 @@
             </div>
 
             <div class="ai-set-field" class:err={!!errorFor("knowledgeChars")}>
-              <span class="ai-set-label">{t("知识区预算")}</span>
+              <span class="ai-set-label">{t("资料预算")}</span>
               <input
                 class="ai-set-input"
                 data-field="knowledgeChars"
@@ -922,25 +924,33 @@
                 value={numAttr(draft.prefs.knowledgeChars)}
                 on:input={(e) => setP({ knowledgeChars: numFrom(e) })}
               />
-              <span class="ai-set-help">{t("知识区按书单独保存；超出预算会截断。")}</span>
+              <span class="ai-set-help">{t("每轮最多注入这么多字的资料，检索片段与整篇回退共用。")}</span>
               {#if errorFor("knowledgeChars")}<span class="ai-set-err">{errorFor("knowledgeChars")}</span>{/if}
             </div>
 
             <div class="ai-set-source">
               <div class="ai-set-source-main">
-                <span class="ai-set-source-label">{t("知识区")}</span>
-                {#if knowledge}
-                  <span class="ai-set-source-title" title={knowledge.docId}>《{knowledge.docTitle || t("未命名笔记")}》</span>
-                  {#if knowledge.notebookName}<span class="ai-set-source-sub">{knowledge.notebookName}</span>{/if}
+                <span class="ai-set-source-label">{t("资料文档")}</span>
+                {#if knowledgeDocs.length}
+                  <span class="ai-set-source-title" title={knowledgeDocs[0].docId}>《{knowledgeDocs[0].docTitle || t("未命名笔记")}》</span>
+                  {#if knowledgeDocs.length > 1}
+                    <span class="ai-set-source-sub">{t("等 {n} 篇", { n: knowledgeDocs.length })}</span>
+                  {:else if knowledgeDocs[0].notebookName}
+                    <span class="ai-set-source-sub">{knowledgeDocs[0].notebookName}</span>
+                  {/if}
                 {:else}
-                  <span class="ai-set-source-title muted">{t("未选择知识区")}</span>
+                  <span class="ai-set-source-title muted">{t("还没有挂载资料")}</span>
                 {/if}
               </div>
               <div class="ai-set-inline">
-                <button class="ai-set-mini" on:click={pickKnowledge}>{knowledge ? t("更换") : t("选择文档")}</button>
-                {#if knowledge}<button class="ai-set-mini" on:click={() => onClearKnowledge?.()}>{t("清除")}</button>{/if}
+                <button class="ai-set-mini" on:click={pickKnowledge}>{t("添加文档")}</button>
+                {#if onManageKnowledge}
+                  <button class="ai-set-mini" on:click={() => onManageKnowledge?.()}>{t("管理")}</button>
+                {:else if knowledgeDocs.length}
+                  <button class="ai-set-mini" on:click={() => onClearKnowledge?.()}>{t("清除")}</button>
+                {/if}
               </div>
-              <span class="ai-set-help">{t("选择文档会打开文档树；知识区绑定不随本窗口保存，立即生效。")}</span>
+              <span class="ai-set-help">{t("挂载的资料按书单独保存，提问时按关键词检索命中段落；超出预算会截断。")}</span>
             </div>
           {:else if activeGroup === "data"}
             <div class="ai-set-group-hd">

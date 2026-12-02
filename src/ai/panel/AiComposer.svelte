@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { onMount, tick } from "svelte";
 
   /** 占位提示 */
   export let placeholder = "";
@@ -7,6 +7,14 @@
   export let disabled = false;
   /** 是否有内容（双向绑定给父组件控制发送按钮） */
   export let hasText = false;
+  /**
+   * 挂载时的初始文本。文本存在 contenteditable 的 DOM 里而不是 Svelte 状态，
+   * 父组件用 `{#if}` 切走视图会把本组件销毁、再切回来就是全新空框；
+   * 由父组件把草稿存成状态再从这里灌回来，切页签才不丢字。
+   */
+  export let initialText = "";
+  /** 每次输入后把当前文本交给父组件（草稿的保存口） */
+  export let onText: ((text: string) => void) | undefined = undefined;
   /** 发送键：enter = Enter 发送（Shift+Enter 换行）；mod+enter = ⌘/Ctrl+Enter 发送 */
   export let sendShortcut: "enter" | "mod+enter" = "enter";
   /** Enter 提交（Shift+Enter 换行） */
@@ -22,9 +30,15 @@
     return (el?.textContent || "").replace(/[\u200b\ufeff]/g, "").trim();
   }
 
+  function rawText(): string {
+    // 上报草稿用：只剥零宽占位符，不 trim —— 首尾空格是用户自己打的
+    return (el?.textContent || "").replace(/[​﻿]/g, "");
+  }
+
   function syncState(): void {
     const text = textOf();
     hasText = !!text;
+    onText?.(rawText());
     if (el) {
       el.classList.toggle("is-empty", !el.textContent || !el.textContent.replace(/[\u200b\ufeff]/g, "").trim());
       autoGrow();
@@ -114,6 +128,13 @@
   export function focus(): void {
     try { el?.focus(); } catch { /* 容器离屏时忽略 */ }
   }
+
+  // 回填草稿：不抢焦点（切回对话页签可能只是想看一眼），用户点进去再接着写
+  onMount(() => {
+    if (!initialText || el?.textContent) return;
+    el.textContent = initialText;
+    syncState();
+  });
 </script>
 
 <!-- svelte-ignore a11y-no-noninteractive-tabindex -->

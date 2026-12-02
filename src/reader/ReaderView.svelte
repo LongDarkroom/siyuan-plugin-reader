@@ -35,6 +35,8 @@ import { getLogger } from "../core/logger.ts";
   import { placeTip, TIP_DELAY_MS } from "./tooltip.ts";
   import { isHostDragActive, toHostPoint } from "./host-drag-bridge.ts";
   import BookToolbar from "./BookToolbar.svelte";
+  // 2026-12-02 左侧功能竖条（桌面档替代上下栏；手机档仍走原上下栏）
+  import SideRail from "./SideRail.svelte";
   // 2026-11-06 统一线性图标：上下栏不再用字符/emoji 拼贴
   import { ICONS } from "./icons.ts";
   // 2026-11-19 沉浸阅读：只隐藏思源外框，系统全屏留给 macOS 绿钮
@@ -122,7 +124,7 @@ import { getLogger } from "../core/logger.ts";
     rangeLabel,
     sectionIndexFromTocSplit,
   } from "../ai/panel/ai-toc.ts";
-  import type { KnowledgeSource } from "../ai/panel/ai-knowledge.ts";
+  import { KNOWLEDGE_MAX_DOCS, KNOWLEDGE_MAX_KEYWORDS, type KnowledgeDoc } from "../ai/panel/ai-knowledge.ts";
   import { composeNoteMarkdown, type NotePlan } from "../ai/panel/ai-note-plan.ts";
   import type { BookshelfStore, BookMeta, BookMark } from "../reader/bookshelf-store";
   // [REword patch 2026-08-29] PDF 缩放：复用 ReadingProgress.zoom 字段
@@ -235,6 +237,7 @@ import { getLogger } from "../core/logger.ts";
   // 2026-08-28：连续朗读控制器（参考 Readest：多引擎 system/youdao/edge + 句子高亮 + 控制条）
   import { ReaderTtsController, DEFAULT_REWORD_TTS, type RewordTtsSettings, type TtsState } from "./reader-tts";
   import { putFile, removeFile } from "../siyuan/api";
+  import { sqlQuery, sqlEscape } from "../siyuan/attrs";
   // 2026-11-17：PDF 整本翻译 → 双语对照 PDF（静态 import：catch 块里要用 PdfTranslateError）
   import { runPdfBilingualTranslate, PdfTranslateError } from "./pdf-translate-pipeline.ts";
   // 2026-09-09 P1：矩形框选标注默认色
@@ -1427,6 +1430,150 @@ import { getLogger } from "../core/logger.ts";
     tailLeft = anchorRect.left - viewRect.left + anchorRect.width / 2;
   }
 
+  /* ================= 2026-12-02 竖条模式：浮层跟着按钮走 =================
+   * 目录 / 我的标记 / 搜索这三个浮层，锚点原本是「顶栏下沿 + 左右 8px」。
+   * 竖条接管入口后这套锚点全失效：竖条贴底时点「目录」，面板还是从左上角冒出来，
+   * 尾巴指向空气。这里按「竖条当前吸附边 + 那个按钮的中心」重算落点：
+   *   - 落点写进 --rail-pop-x / --rail-pop-y（相对 .reader-view，与抽屉坐标系一致）；
+   *   - 尾巴中心写进 --rail-tail-x / --rail-tail-y（绝对坐标，独立元素 .rail-pop-tail）；
+   *   - 尾巴朝哪边由根节点的 data-rail-dock 决定（纯 CSS，不在 JS 里画三角）；
+   *   - --rail-pop-max 在上下档收窄 max-height，免得 70vh 的面板顶出可视区。
+   * ⚠️ 三个面板的 `style` 属性都是 Svelte 绑定的（--tail-left），所以位置**不能**
+   *    用 el.style.left 直接写（下一帧会被绑定整体重写），必须走根节点变量。
+   */
+  let railPopX = 0;
+  let railPopY = 54;
+  let railPopTail = 24;
+  /** 尾巴中心（相对 .reader-view）。**不能**用面板的 ::before 画：
+   *  抽屉自身 `overflow-y:auto` 会把超出边界的伪元素裁掉（上/下档直接看不见）。 */
+  let railTailX = -999;
+  let railTailY = -999;
+  let railPopMax = 0; // 0 = 不额外限制（沿用 70dvh）
+  let railPopPlaced = false;
+  let marksEl: HTMLDivElement | null = null;
+  let searchEl: HTMLDivElement | null = null;
+  let railPopRO: ResizeObserver | null = null;
+  let railPopSeq = 0;
+  const RAIL_POP_GAP = 10;
+  const RAIL_POP_EDGE = 8;
+
+  function railPopoverEl(): HTMLDivElement | null {
+    // 设置面板（2026-12-02）：它的 DOM 在 SettingsDialog 内部，通过锚定类定位，
+    // 所以只能查而不能 bind:this（组件没把 panelEl 导出）。
+    if (showSettings) {
+      return (readerViewEl?.querySelector(".rwd-backdrop.rail-anchored .rwd-panel") as HTMLDivElement | null) ?? null;
+    }
+    if (activeDrawer === "toc") return tocListEl;
+    if (activeDrawer === "marks") return marksEl;
+    if (showSearch) return searchEl;
+    return null;
+  }
+  function railPopoverKey(): DrawerKind | "search" | "settings" | null {
+    if (showSettings) return "settings";
+    if (activeDrawer) return activeDrawer;
+    return showSearch ? "search" : null;
+  }
+
+  function placeRailPopover() {
+    const key = railOn ? railPopoverKey() : null;
+    const el = key ? railPopoverEl() : null;
+    const railEl = readerViewEl?.querySelector<HTMLElement>(".re-rail") ?? null;
+    const btn = key ? readerViewEl?.querySelector<HTMLElement>(`.re-rail [data-rail-key="${key}"]`) ?? null : null;
+    if (!key || !el || !railEl || !btn) {
+      railPopPlaced = false;
+      return;
+    }
+    const host = readerViewEl.getBoundingClientRect();
+    const rb = railEl.getBoundingClientRect();
+    const bb = btn.getBoundingClientRect();
+    // 竖条已收起时按钮是 display:none（rect 全 0）——退回用把手本身当锚点，
+    // 否则这里会判成「没法落位」，面板被 [data-rail-pop="pending"] 的 CSS 藏起来。
+    const anchor = bb.width > 0 ? bb : rb;
+    const w = el.offsetWidth || 300;
+    const h = el.offsetHeight || 320;
+    let nx = railPopX;
+    let ny = railPopY;
+    let nt = railPopTail;
+    let nm = 0;
+
+    if (railDock === "left" || railDock === "right") {
+      // 竖排竖条：面板在竖条外侧，纵向让「按钮中心」落在面板顶下 26px 处
+      nx = railDock === "left"
+        ? rb.right - host.left + RAIL_POP_GAP
+        : rb.left - host.left - w - RAIL_POP_GAP;
+      const cy = anchor.top - host.top + anchor.height / 2;
+      ny = clamp(cy - 26, RAIL_POP_EDGE, Math.max(RAIL_POP_EDGE, host.height - h - RAIL_POP_EDGE));
+      nt = clamp(cy - ny, 20, Math.max(20, h - 20));
+    } else {
+      // 横排竖条：面板在竖条上方/下方，横向以按钮中心对齐并夹在可视区内
+      const cx = anchor.left - host.left + anchor.width / 2;
+      ny = railDock === "top"
+        ? rb.bottom - host.top + RAIL_POP_GAP
+        : rb.top - host.top - h - RAIL_POP_GAP;
+      nx = clamp(cx - w / 2, RAIL_POP_EDGE, Math.max(RAIL_POP_EDGE, host.width - w - RAIL_POP_EDGE));
+      nt = clamp(cx - nx, 20, Math.max(20, w - 20));
+      // 上下档纵向空间有限：把 max-height 压到「竖条到面板对侧边缘」之间
+      nm = railDock === "top"
+        ? Math.max(160, Math.round(host.height - (rb.bottom - host.top) - RAIL_POP_GAP * 2 - RAIL_POP_EDGE))
+        : Math.max(160, Math.round(rb.top - host.top - RAIL_POP_GAP * 2 - RAIL_POP_EDGE));
+      ny = Math.max(RAIL_POP_EDGE, Math.round(ny));
+    }
+    nx = Math.round(nx);
+    nt = Math.round(nt);
+
+    // 尾巴中心：贴在面板靠竖条那条边上，纵向/横向偏移 = nt
+    const tx = railDock === "left" ? nx : railDock === "right" ? nx + w : nx + nt;
+    const ty = railDock === "top" ? ny : railDock === "bottom" ? ny + h : ny + nt;
+
+    // 值没变就不写（ResizeObserver → 重排 → 再回调 的回环靠这条断掉）
+    if (nx !== railPopX || ny !== railPopY || nt !== railPopTail || nm !== railPopMax
+      || tx !== railTailX || ty !== railTailY) {
+      railPopX = nx;
+      railPopY = ny;
+      railPopTail = nt;
+      railPopMax = nm;
+      railTailX = tx;
+      railTailY = ty;
+    }
+    railPopPlaced = true;
+  }
+
+  /** 换面板 / 换吸附边时重新挂观察器：内容异步填充导致高度变化时要跟着挪 */
+  function watchRailPopover() {
+    const el = railOn ? railPopoverEl() : null;
+    if (railPopRO) railPopRO.disconnect();
+    railPopRO = null;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    railPopRO = new ResizeObserver(() => { if (railOn) placeRailPopover(); });
+    railPopRO.observe(el);
+  }
+
+  /**
+   * 竖条自己在动的时候（拖动松手吸附 / 收起展开动画）读到的都是中间位置，
+   * 单次 tick 落位会停在半路。这里在接下来几百毫秒里逐帧重算 —— placeRailPopover
+   * 只在值变了才写状态，所以逐帧调用不会抖，也不会把 Svelte 更新刷爆。
+   */
+  function settleRailPopover(budget = 620) {
+    const t0 = performance.now();
+    const step = () => {
+      if (!railOn) return;
+      placeRailPopover();
+      if (performance.now() - t0 < budget) requestAnimationFrame(step);
+      else watchRailPopover();
+    };
+    requestAnimationFrame(step);
+  }
+
+  /** 一帧后再落位（等抽屉渲染出真实宽高）；连续调用只跑最后一次 */
+  function queueRailPopoverPlace() {
+    const id = ++railPopSeq;
+    void tick().then(() => {
+      if (id !== railPopSeq || !railOn) return;
+      placeRailPopover();
+      watchRailPopover();
+    });
+  }
+
   /* ================= 2026-10-25 P0-1：常驻侧边栏（停靠模式） =================
    * 对标 Readest sidebar / 微信读书目录栏。与"抽屉"的本质区别是**正文让位不遮挡**：
    * 停靠时 .reader-stage 加 margin-left 压缩宽度，foliate 的 ResizeObserver 走
@@ -1528,6 +1675,8 @@ import { getLogger } from "../core/logger.ts";
       await tick();
       computeDrawerTail(activeDrawer);
     }
+    // 竖条模式：锚点在竖条按钮上，且随吸附边换方向（贴底时从下往上弹）
+    queueRailPopoverPlace();
     // 2026-10-25 停靠联动：停靠模式下关掉最后一个面板 → 连带退出停靠（不留空栏占正文宽度）
     if (sidebarPinned && !activeDrawer && !showSearch) {
       sidebarPinned = false;
@@ -1659,6 +1808,9 @@ import { getLogger } from "../core/logger.ts";
    * 不挂自动收起定时器 —— 用户点正文或翻页时自然收起，与常态交互同一套规则。
    */
   function maybeShowChromeGestureHint(): void {
+    // 2026-12-02：竖条模式下顶栏整条不渲染，顶部那枚小圆点也被 CSS 一并隐藏
+    // —— 这句「点小圆点展开上下栏」会指着一个已经不在的入口，直接跳过。
+    if (railOn) return;
     try {
       if (localStorage.getItem("reader.chrome-gesture-hint.v1")) return;
       localStorage.setItem("reader.chrome-gesture-hint.v1", "1");
@@ -4968,11 +5120,6 @@ import { getLogger } from "../core/logger.ts";
     releaseTopBarForPopover();
   }
 
-  // 左右翻页箭头「按住连翻」状态
-  let turnPressed: "" | "prev" | "next" = "";
-  let turnTimer: any = null;
-  let turnInterval: any = null;
-
   function turnPrev() {
     void view?.goLeft?.();
   }
@@ -5000,39 +5147,16 @@ import { getLogger } from "../core/logger.ts";
     catch (__e) { logSwallow(__e, "goNextChapter", "debug"); }
   }
 
-  /** 箭头按下：立即翻一页 + 长按 450ms 后每 260ms 连翻 */
-  function arrowDown(dir: "prev" | "next") {
-    if (turnPressed && turnPressed !== dir) {
-      // 已在连翻另一方向 → 切换方向时先停旧定时器
-      stopArrowRepeat();
-    }
-    turnPressed = dir;
-    if (dir === "prev") turnPrev();
-    else turnNext();
-    if (turnTimer) clearTimeout(turnTimer);
-    turnTimer = setTimeout(() => {
-      turnTimer = null;
-      turnInterval = setInterval(() => {
-        if (dir === "prev") turnPrev();
-        else turnNext();
-      }, 260);
-    }, 450);
-  }
-
-  function stopArrowRepeat() {
-    if (turnTimer) clearTimeout(turnTimer);
-    turnTimer = null;
-    if (turnInterval) clearInterval(turnInterval);
-    turnInterval = null;
-    turnPressed = "";
-  }
-
   function toggleSettings() {
     showSettings = !showSettings;
     settingsInitialTab = null;
     settingsInitialSub = null;
     showSearch = false;
     showToc = false;
+    // 2026-12-02：设置是**模态弹窗**（自带遮罩），底下的抽屉必须一起收，
+    // 否则它会从弹窗左边露出来一截（原来只收了 showToc）。
+    showMarks = false;
+    activeDrawer = null;
     // v1.3.0：打开设置时刷新本书 Token 累计显示
     if (showSettings) refreshBookTokenUsage();
     // 2026-08-28：打开设置时同步最新朗读设置（从持久化读入）
@@ -5044,7 +5168,9 @@ import { getLogger } from "../core/logger.ts";
     if (showSettings) syncFontSizeFromSiyuan();
     // 2026-10-08 顶栏浮层化：设置面板的锚点（⚙ 按钮）在顶栏里，
     // 顶栏若此刻是收起的，面板就会挂在一个不可见的锚点下方 ⇒ 保持顶栏可见。
+    // 2026-12-02 竖条模式：锚点变成竖条上的 ⚙，落点改由 placeRailPopover 算。
     if (showSettings) ensureTopBarForPopover();
+    queueRailPopoverPlace();
   }
 
   /**
@@ -5057,7 +5183,11 @@ import { getLogger } from "../core/logger.ts";
     settingsInitialSub = null;
     showSearch = false;
     showToc = false;
+    // 竖条模式：面板是锚定的，另外两个抽屉不跟着收就会叠在同一落点上
+    showMarks = false;
+    activeDrawer = null;
     ensureTopBarForPopover();
+    queueRailPopoverPlace();
   }
 
   /** 从词典弹窗直达「词典管理」二级页（2026-11-20：无可用词典时的引导按钮） */
@@ -5068,12 +5198,35 @@ import { getLogger } from "../core/logger.ts";
     showSettings = true;
     showSearch = false;
     showToc = false;
+    showMarks = false;
+    activeDrawer = null;
     ensureTopBarForPopover();
+    queueRailPopoverPlace();
   }
 
   function closeSettingsDialog() {
     showSettings = false;
     settingsInitialSub = null;
+    // 竖条模式：尾巴与落点跟着面板一起收（railGeomKey 里已含 showSettings，
+    // 这里显式再排一次，避免「关得太快、下一帧才更新」时留下孤零零的三角）。
+    queueRailPopoverPlace();
+  }
+
+  /**
+   * 竖条模式下设置面板没有遮罩 —— 遮罩 z-index 40 会拦住竖条（z-index 5），
+   * 用户点「目录」得先点两下（第一下只关设置）。所以「点空白关闭」改由根节点兜。
+   *
+   * ⚠️ 只处理**同一文档内**的点击：正文在 foliate 的 iframe 里，事件不会冒泡上来，
+   *    于是面板在翻页/划词时保持打开 —— 这正是锚定形态想要的非模态行为
+   *    （调字号时能顺手翻页，边调边看）。
+   */
+  function onRailSettingsOutsideClick(e: MouseEvent) {
+    if (!showSettings || !railOn) return;
+    const t = e.target as HTMLElement | null;
+    if (!t) return;
+    // 面板自己、以及竖条（点竖条别的按钮由互斥逻辑接管，不能在这里抢先关掉再开）
+    if (t.closest(".rwd-panel") || t.closest(".re-rail")) return;
+    closeSettingsDialog();
   }
 
   /* ================= 2026-10-24 移动端适配 Phase 2.1：紧凑顶栏 ⋯ 溢出菜单 =================
@@ -5199,6 +5352,10 @@ import { getLogger } from "../core/logger.ts";
     if (showSearch) {
       showSettings = false;
       showToc = false;
+      // 2026-12-02：原来只收 showToc，漏了「我的标记」——
+      // 两个面板会叠在同一个落点上（后画的盖住前一个），尾巴指哪个都说不清。
+      showMarks = false;
+      activeDrawer = null;
       // 2026-10-08 顶栏浮层化：🔍 按钮在顶栏里，顶栏收起时搜索面板会挂在不可见锚点下。
       ensureTopBarForPopover();
     } else {
@@ -5210,6 +5367,8 @@ import { getLogger } from "../core/logger.ts";
         sidebarPinned = false;
       }
     }
+    // 竖条模式：搜索面板同样挂在 🔍 按钮上（贴底/贴右时从对应方向弹出）
+    queueRailPopoverPlace();
     persistSidebar();
   }
 
@@ -5660,12 +5819,78 @@ import { getLogger } from "../core/logger.ts";
   let viewportBp: ViewportBreakpoint = "desktop";
   $: viewportBp = $viewport.breakpoint;
   $: isCompactToolbar = isIphoneMode || isPhoneBreakpoint(viewportBp);
+
+  /* ============================================================
+   * 2026-12-02 左侧功能竖条
+   * ------------------------------------------------------------
+   * 桌面档（非手机 / 非窄视口）用竖条替代上下栏：顶栏只剩书名·章节信息条，
+   * 底栏整条不渲染，进度改走竖条外侧的发丝线。
+   *
+   * ⚠️ 手机档**必须**退回原上下栏（`isCompactToolbar` 门控）：
+   *   44px 宽的竖条在触屏上命中区不够；手机底栏的翻页键是刚需，竖条上没有。
+   * ⚠️ 沉浸阅读时竖条保留 —— 它替代了原来的上下栏，收掉就没有任何入口了。
+   * ============================================================ */
+  $: railOn = settings.layout.railEnabled !== false && !isCompactToolbar && !mobileOverlay;
+  $: railDock = (settings.layout.railDock ?? "left") as "left" | "right" | "top" | "bottom";
+  $: railOffset = typeof settings.layout.railOffset === "number" ? settings.layout.railOffset : 0.5;
+  $: railCollapsed = settings.layout.railCollapsed === true;
+  $: railHairline = settings.layout.progressHairline !== false;
+  /**
+   * 竖条配色：取 `resolvePalette()`（书页色）而**不是**宿主 --b3-*。
+   * 换了阅读配色后竖条要跟着书页走，否则「书页是旧杂志米色、竖条是宿主白」。
+   * 只在依赖项变化时算一次（resolvePalette 内含取色 + 明暗推导）。
+   */
+  $: railPalette = (() => {
+    if (!railOn) return { bg: "#ffffff", fg: "#17181c", fg2: "#555555", isDark: false };
+    try {
+      const { palette, output } = resolvePalette();
+      return { bg: output.bg || palette.bg, fg: palette.fg, fg2: palette.fg2, isDark: !!output.isDark };
+    } catch {
+      return { bg: "#ffffff", fg: "#17181c", fg2: "#555555", isDark: siyuanThemeMode === "dark" };
+    }
+  })();
+
+  function onRailPersistPos(d: "left" | "right" | "top" | "bottom", off: number): void {
+    settings = settingsStore.update({
+      layout: { ...settings.layout, railDock: d, railOffset: Math.round(off * 1000) / 1000 },
+    });
+    // 拖动落位：条子会吸到边上（还有一段 settle），浮层得跟着挪到位
+    settleRailPopover();
+  }
+  function onRailToggleCollapsed(v: boolean): void {
+    settings = settingsStore.update({ layout: { ...settings.layout, railCollapsed: v } });
+    // 收起/展开是 210ms 的过渡，浮层按帧跟随（否则会停在旧尺寸对应的位置）
+    settleRailPopover(420);
+  }
+  function onRailToggleHairline(): void {
+    settings = settingsStore.update({ layout: { ...settings.layout, progressHairline: !railHairline } });
+  }
   /* 2026-11-19 P2-3：极窄两档改由状态类驱动（原来是 @media max-width:420 / 380）。
    * 好处：① 只有一套真源（BREAKPOINTS），② 桌面窄窗调试时能手动切类复现，
    * ③ 与 re-phone 同源，不会再出现「JS 判 481、CSS 判 479」那种 1px 缝。 */
   $: vpWidth = $viewport.width;
   $: isNarrowVp = vpWidth <= BREAKPOINTS.narrowPhone;
   $: isTinyVp = vpWidth <= BREAKPOINTS.tinyPhone;
+  /**
+   * 竖条几何一变（换边 / 拖动落位 / 收起展开 / 窗口缩放），已经打开的浮层要跟着挪。
+   * 收起展开是 210ms 的 CSS 过渡，中途量到的是过渡中的中间尺寸 ⇒ 落位函数在
+   * 一帧后才量（queueRailPopoverPlace 内部 tick），加上 ResizeObserver 兜第二轮。
+   */
+  $: railGeomKey = railOn
+    ? `${railDock}|${railOffset}|${railCollapsed}|${vpWidth}|${activeDrawer ?? ""}|${showSearch ? 1 : 0}|${showSettings ? 1 : 0}`
+    : "";
+  $: if (railGeomKey) queueRailPopoverPlace();
+
+  /**
+   * 当前锚定在竖条上的浮层是谁（2026-12-02）。
+   * 模板要拿它给「小啾啾」判层级：设置面板的遮罩 z-index 是 40，
+   * 尾巴默认的 --rz-popover+1(=3) 会被盖掉，得单独抬到面板之上。
+   * ⚠️ 不能直接写 railPopoverKey()：`$:` 只认语句里出现的变量，
+   *    函数体内读的 showSettings / activeDrawer 不算依赖，派生会不更新。
+   */
+  $: railPopKey = railOn
+    ? (showSettings ? "settings" : activeDrawer ?? (showSearch ? "search" : null))
+    : null;
 
   /* 2026-11-19 P1-2：软键盘让位。
    * 移动端键盘**只缩 visualViewport**，布局视口不动 ⇒ `bottom:0` 的元素停在键盘下面。
@@ -10625,6 +10850,7 @@ import { getLogger } from "../core/logger.ts";
       getToc: getBookToc,
       getReaderToolHost: getAiToolHost,
       readKnowledge: readAiKnowledge,
+      searchKnowledge: searchAiKnowledge,
       resolveNoteTarget: resolveAiNoteTarget,
       writeNotePlan: writeAiNotePlan,
       applyAnnotations: applyAiAnnotations,
@@ -10636,33 +10862,71 @@ import { getLogger } from "../core/logger.ts";
   /* ============================ P2：知识区 + 笔记写入 ============================ */
 
   /**
-   * 知识区读取缓存：同一文档 60s 内不重复导出。
-   * 导出整篇文档是重活，而用户连续追问时知识区通常没变；
-   * 换书/换文档按 docId 自然失效，不额外做过期清理。
+   * 资料读取缓存：同一文档 60s 内不重复导出。
+   * 导出整篇文档是重活，而用户连续追问时资料通常没变；
+   * 多篇挂载按 docId 各自缓存；条数天然被挂载上限钳住，不做过期清理。
    */
-  let knowledgeCache: { docId: string; at: number; markdown: string } | null = null;
+  let knowledgeCache = new Map<string, { at: number; markdown: string }>();
   const KNOWLEDGE_CACHE_MS = 60_000;
 
-  /** 供面板注入：读知识区文档的 Markdown（只读，失败返回原因） */
-  async function readAiKnowledge(src: KnowledgeSource): Promise<{ ok: boolean; markdown?: string; error?: string }> {
+  /** 供面板注入：读挂载文档的 Markdown（只读，失败返回原因） */
+  async function readAiKnowledge(src: KnowledgeDoc): Promise<{ ok: boolean; markdown?: string; error?: string }> {
     const docId = String(src?.docId || "").trim();
-    if (!docId) return { ok: false, error: t("未选择知识区文档") };
+    if (!docId) return { ok: false, error: t("未选择资料文档") };
     const now = Date.now();
-    if (knowledgeCache && knowledgeCache.docId === docId && now - knowledgeCache.at < KNOWLEDGE_CACHE_MS) {
-      return { ok: true, markdown: knowledgeCache.markdown };
-    }
+    const hit = knowledgeCache.get(docId);
+    if (hit && now - hit.at < KNOWLEDGE_CACHE_MS) return { ok: true, markdown: hit.markdown };
     const api = await loadDocPickerApi();
     if (!api?.exportMdContent) {
-      return { ok: false, error: t("思源接口未就绪，无法读取知识区") };
+      return { ok: false, error: t("思源接口未就绪，无法读取资料") };
     }
     try {
       const res: any = await api.exportMdContent(docId, false, false, 2, 0, false);
       const md = String(res?.content ?? res?.data?.content ?? "").trim();
-      if (!md) return { ok: false, error: t("知识区文档没有可读内容") };
-      knowledgeCache = { docId, at: now, markdown: md };
+      if (!md) return { ok: false, error: t("资料文档没有可读内容") };
+      knowledgeCache.set(docId, { at: now, markdown: md });
       return { ok: true, markdown: md };
     } catch (__e) {
       logSwallow(__e, "ReaderView.svelte · readAiKnowledge", "warn");
+      return { ok: false, error: __e instanceof Error ? __e.message : String(__e) };
+    }
+  }
+
+  /**
+   * 供面板注入：在挂载的资料文档里按关键词捞命中块（走思源内置全文索引）。
+   *
+   * 这里只做粗筛 —— 打分、按篇分组、裁片段都在面板侧的 groupKnowledgeHits 里做：
+   * 宿主不碰文档标题，省一次查询，分组逻辑也能脱离思源单测。
+   * ⚠️ docId 与关键词都来自用户数据，一律过 sqlEscape：`/api/query/sql` 不支持占位符绑定。
+   */
+  async function searchAiKnowledge(
+    keywords: string[],
+    docIds: string[],
+  ): Promise<{ ok: boolean; rows?: Array<{ docId: string; content: string }>; error?: string }> {
+    const kws = (keywords || [])
+      .map((k) => String(k || "").trim())
+      .filter((k) => k.length >= 2)
+      .slice(0, KNOWLEDGE_MAX_KEYWORDS);
+    const ids = (docIds || []).map((d) => String(d || "").trim()).filter(Boolean).slice(0, KNOWLEDGE_MAX_DOCS);
+    if (!kws.length || !ids.length) return { ok: true, rows: [] };
+    try {
+      const inList = ids.map((id) => `'${sqlEscape(id)}'`).join(",");
+      const like = kws.map((k) => `content LIKE '%${sqlEscape(k)}%'`).join(" OR ");
+      // type<>'d' 排掉文档根块（内容就是标题，命中它等于没命中）。
+      // 粗筛条数跟挂载篇数走：几十篇时固定 120 行会被排在前面的几篇吃满，后面的文档一条都捞不到。
+      // 每篇最终只留 KNOWLEDGE_SNIPPETS_PER_DOC 块，多出来的在分组时被丢掉。
+      const cap = Math.min(400, Math.max(120, ids.length * 8));
+      const rows = await sqlQuery<{ root_id?: string; content?: string }>(
+        `SELECT root_id, content FROM blocks WHERE root_id IN (${inList}) AND type <> 'd' AND content <> '' AND (${like}) LIMIT ${cap}`,
+      );
+      return {
+        ok: true,
+        rows: (rows || [])
+          .map((r) => ({ docId: String(r?.root_id || ""), content: String(r?.content || "") }))
+          .filter((r) => r.docId && r.content),
+      };
+    } catch (__e) {
+      logSwallow(__e, "ReaderView.svelte · searchAiKnowledge", "warn");
       return { ok: false, error: __e instanceof Error ? __e.message : String(__e) };
     }
   }
@@ -15243,8 +15507,6 @@ import { getLogger } from "../core/logger.ts";
     if (timeTimer) clearInterval(timeTimer);
     if (attachTimer1) clearTimeout(attachTimer1);
     if (attachTimer2) clearTimeout(attachTimer2);
-    if (turnTimer) clearTimeout(turnTimer);
-    if (turnInterval) clearInterval(turnInterval);
     if (toastTimer) clearTimeout(toastTimer);
     if (undoTimer) clearTimeout(undoTimer);
     if (hoverHideTimer) clearTimeout(hoverHideTimer);
@@ -15390,6 +15652,7 @@ import { getLogger } from "../core/logger.ts";
   on:focusout={onTipFocusOut}
   on:pointerdown={hideTip}
   on:wheel={hideTip}
+  on:click={onRailSettingsOutsideClick}
   data-view-transition-root=""
   class:re-phone={viewportBp === "phone"}
   class:re-large-phone={viewportBp === "largePhone"}
@@ -15399,7 +15662,11 @@ import { getLogger } from "../core/logger.ts";
   class:kb-open={kbOpen}
   class:chrome-revealed={bottomBarRevealed}
   class:sidebar-docked={anyDockPanel()}
-  style="--re-sidebar-w:{sidebarWidth}px;--re-kb:{kbInset}px"
+  class:rail-on={railOn}
+  data-rail-dock={railOn ? railDock : undefined}
+  data-rail-pop={railOn ? (railPopPlaced ? "on" : "pending") : undefined}
+  data-rail-pop-key={railPopKey ?? undefined}
+  style="--re-sidebar-w:{sidebarWidth}px;--re-kb:{kbInset}px;--rail-pop-x:{railPopX}px;--rail-pop-y:{railPopY}px;--rail-tail-x:{railTailX}px;--rail-tail-y:{railTailY}px;--rail-pop-max:{railPopMax ? railPopMax + 'px' : '9999px'}"
 >
   <!-- 2026-11-20：沉浸切换的过渡遮罩。
        思源外框（顶栏/状态栏/左右竖条/页签行）是 display:none **瞬时**让位的，
@@ -15425,6 +15692,51 @@ import { getLogger } from "../core/logger.ts";
       <span>{t("退出沉浸")}</span>
     </button>
   {/if}
+  <!-- 2026-12-02 左侧功能竖条（桌面档的唯一下上栏入口）。
+       手机/窄视口不渲染（railOn=false），仍走原来的上下栏。 -->
+  {#if railOn}
+    <SideRail
+      {t}
+      bg={railPalette.bg}
+      fg={railPalette.fg}
+      fg2={railPalette.fg2}
+      isDark={railPalette.isDark}
+      {progress}
+      {progressText}
+      {etaText}
+      {remainingText}
+      {chapterMarks}
+      hairline={railHairline}
+      reflow={caps.reflow}
+      {bilingualView}
+      bilingualActive={bilingualProgress.active}
+      bilingualDone={bilingualProgress.done}
+      bilingualTotal={bilingualProgress.total}
+      activeToc={showToc}
+      activeMarks={showMarks}
+      activeSearch={showSearch}
+      activeSettings={showSettings}
+      activeAi={aiOverlay && showAiPanel}
+      immersive={readerImmersive}
+      dock={railDock}
+      offset={railOffset}
+      collapsed={railCollapsed}
+      onShelf={() => (mobileOverlay ? onBack?.() : (onCloseTab ? onCloseTab() : onBack?.()))}
+      onToc={() => void toggleDrawer("toc")}
+      onMarks={() => void toggleDrawer("marks")}
+      onAi={onTopbarAi}
+      onSearch={toggleSearch}
+      onSettings={toggleSettings}
+      onImmersive={toggleImmersive}
+      onSelectView={selectBilingualView}
+      onPretranslate={() => void openPretranslate()}
+      onBilingualSettings={openBilingualSettingsPanel}
+      onToggleHairline={onRailToggleHairline}
+      onToggleCollapsed={onRailToggleCollapsed}
+      onPersistPos={onRailPersistPos}
+    />
+  {/if}
+
   <!-- 2026-11-06 微信读书式上下栏：顶栏永远是浮层（脱离文档流、浮在正文上方）。
        · reader-toolbar-floating —— 固定类名，不再有「常驻/悬浮」两档
        · reader-toolbar-revealed —— 显隐唯一开关（收起态见 CSS 的 translateY + opacity）
@@ -15435,6 +15747,7 @@ import { getLogger } from "../core/logger.ts";
     data-dismiss-ignore
     class:reader-toolbar-revealed={topBarRevealed}
     class:reader-toolbar-iphone={isIphoneMode}
+    class:reader-toolbar-info-only={railOn}
     bind:this={topBarEl}
     on:pointerdown={onChromePointerDown}
   >
@@ -15608,6 +15921,13 @@ import { getLogger } from "../core/logger.ts";
         class:turned={cornerHint.turned}
       ></div>
     </div>
+  {/if}
+
+  <!-- 2026-12-02 竖条模式：浮层的「小啾啾」（指向竖条上被点的那个按钮）。
+       独立元素而不是面板的 ::before —— 抽屉是 overflow:auto，伪元素出界会被裁掉。
+       排在三个面板之前，同层级下由面板盖住重叠的那半截，只露出外面那个尖。 -->
+  {#if railOn && railPopPlaced}
+    <div class="rail-pop-tail" data-side={railDock} aria-hidden="true"></div>
   {/if}
 
   {#if showToc}
@@ -15944,7 +16264,7 @@ import { getLogger } from "../core/logger.ts";
   {/if}
 
   {#if showSearch}
-    <div class="reader-popover reader-search">
+    <div class="reader-popover reader-search" bind:this={searchEl}>
       <div class="reader-search-row">
         <input
           class="reader-search-input"
@@ -16084,7 +16404,7 @@ import { getLogger } from "../core/logger.ts";
   {/if}
 
   {#if showMarks}
-    <div class="reader-popover reader-marks" style="--tail-left:{tailLeft}px" on:wheel|stopPropagation>
+    <div class="reader-popover reader-marks" bind:this={marksEl} style="--tail-left:{tailLeft}px" on:wheel|stopPropagation>
       <div class="reader-marks-head">
         <div class="reader-marks-title">
           <span>{t("我的标记")}</span>
@@ -16230,6 +16550,7 @@ import { getLogger } from "../core/logger.ts";
     -->
     <SettingsDialog
       open={showSettings}
+      anchored={railOn}
       initialTab={settingsInitialTab}
       initialSub={settingsInitialSub}
       {settings}
@@ -16292,32 +16613,9 @@ import { getLogger } from "../core/logger.ts";
         </div>
       {/if}
     {/if}
-    {#if opened && !errorMsg}
-      <div class="reader-side-tap" aria-hidden="false">
-        <button
-          class="reader-side-arrow reader-side-left reader-ui-transition"
-          title={t("上一页（←/PageUp）")}
-          aria-label={t("上一页")}
-          on:pointerdown={() => arrowDown("prev")}
-          on:pointerup={stopArrowRepeat}
-          on:pointerleave={stopArrowRepeat}
-          on:pointercancel={stopArrowRepeat}
-        >
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
-        </button>
-        <button
-          class="reader-side-arrow reader-side-right reader-ui-transition"
-          title={t("下一页（→/PageDown/空格）")}
-          aria-label={t("下一页")}
-          on:pointerdown={() => arrowDown("next")}
-          on:pointerup={stopArrowRepeat}
-          on:pointerleave={stopArrowRepeat}
-          on:pointercancel={stopArrowRepeat}
-        >
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
-        </button>
-      </div>
-    {/if}
+    <!-- 2026-12-02：左右两侧的半透明悬浮翻页箭头整组下线（用户要求）。
+         翻页不走这里也照样能用：正文左右点击分区、←/→/PageUp/PageDown/空格、
+         滚轮、触摸横滑都还在（见 turnPrev / turnNext 的其它入口）。 -->
   </div>
 
   <!-- 2026-08-26 调试 HUD：foliate 原生标注管线诊断（DEBUG_READER=true 时显示） -->
@@ -16336,6 +16634,7 @@ import { getLogger } from "../core/logger.ts";
        此前误置于 stage 内，被 position:absolute 的 .reader-container 遮挡 + overflow:hidden 裁切导致不可见）。
        2026-08-30 改造：① 目录 / 书签 / 摘录三个入口已统一上移到顶栏左侧，底栏不再重复摆放；
        2026-11-06：底栏与顶栏共用 chromePinned（中心点击一起开合），不再有常驻圆点。 -->
+  {#if !railOn}
   <div
     class="reader-bottom-bar"
     data-dismiss-ignore
@@ -16380,6 +16679,7 @@ import { getLogger } from "../core/logger.ts";
     <button class="reader-btn reader-chrome-btn" title={t("下一页")} on:click={turnNext}><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.chevronRight}</svg></button>
     <button class="reader-btn reader-chrome-btn reader-chrome-btn-sm" title={t("下一章（Alt+→）")} on:click={goNextChapter}><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.nextChapter}</svg></button>
   </div>
+  {/if}
 
   <!-- 2026-08-28：连续朗读控制条（参考 Readest 朗读体验） -->
   {#if showTtsBar}
@@ -16911,6 +17211,7 @@ import { getLogger } from "../core/logger.ts";
         getToc={getBookToc}
         getReaderToolHost={getAiToolHost}
         readKnowledge={readAiKnowledge}
+        searchKnowledge={searchAiKnowledge}
         resolveNoteTarget={resolveAiNoteTarget}
         writeNotePlan={writeAiNotePlan}
         applyAnnotations={applyAiAnnotations}
@@ -17230,6 +17531,106 @@ import { getLogger } from "../core/logger.ts";
       border-bottom: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.1));
     }
   }
+  /* ============================================================
+   * 2026-12-02 左侧功能竖条模式：顶栏整条不渲染
+   * ------------------------------------------------------------
+   * 竖条接管了全部功能入口（SideRail.svelte），顶部再留一条「书名 · 章节」
+   * 只是一条 44px 的白带压着正文 —— 2026-12-02 晚按用户要求整条去掉。
+   * ⚠️ 结构**不动**、只在这里 display:none：floating / iphone 那几套状态类、
+   * 以及 smoke-topbar-floating 的 37 条源契约都指着这份 markup；
+   * 而且 `topBarRevealed` 仍是上下栏模式的唯一显隐真源，不能混进来。
+   * ============================================================ */
+  .reader-toolbar-info-only {
+    display: none;
+  }
+  /* 竖条模式下顶部中央那枚小圆点没有存在意义（它本来只负责把两栏叫出来）；
+     ⚠️ 顶栏本身是 display:none（见 .reader-toolbar-info-only），圆点是另一个节点。 */
+  .reader-view.rail-on .reader-top-handle {
+    display: none;
+  }
+  /* ============================================================
+   * 2026-12-02 竖条模式：目录 / 我的标记 / 搜索三个浮层「跟着按钮走」
+   * ------------------------------------------------------------
+   * 落点由 JS 写进根节点变量（placeRailPopover）：
+   *   --rail-pop-x / --rail-pop-y  面板左上角（相对 .reader-view，与抽屉同坐标系）
+   *   --rail-tail-x / -y           尾巴中心的绝对坐标（独立元素 .rail-pop-tail 用）
+   *   --rail-pop-max               上下档的可用高度（竖排不限制）
+   * 尾巴朝哪边只由 data-rail-dock 决定：同一份三角，转个角度就换方向。
+   * ⚠️ 位置不能写在面板自己身上（三个面板的 style 都是 Svelte 绑定的
+   *    --tail-left，imperative 写 el.style.left 会被下一帧整体重写）。
+   * ============================================================ */
+  .reader-view.rail-on .reader-toc,
+  .reader-view.rail-on .reader-marks,
+  .reader-view.rail-on .reader-search {
+    top: var(--rail-pop-y, 54px);
+    left: var(--rail-pop-x, 8px);
+    right: auto;
+    bottom: auto;
+    /* min() 里给 9999px 兜底：--rail-pop-max 为 0（竖排）时仍等于 70dvh */
+    max-height: min(70dvh, var(--rail-pop-max, 9999px));
+    animation: rail-pop-in 160ms ease-out;
+    transform-origin: left center;
+  }
+  /* 落位前先藏住一帧：否则会在旧的 top/left 上先闪一下再跳过去 */
+  .reader-view.rail-on[data-rail-pop="pending"] .reader-toc,
+  .reader-view.rail-on[data-rail-pop="pending"] .reader-marks,
+  .reader-view.rail-on[data-rail-pop="pending"] .reader-search {
+    visibility: hidden;
+  }
+  /* 尾巴收进独立元素（.rail-pop-tail）：抽屉自己 `overflow-y:auto`，
+     长在 ::before 上的三角只要出了边界就被裁——上/下档会完全看不见。 */
+  .rail-pop-tail {
+    position: absolute;
+    left: calc(var(--rail-tail-x, -999px) - 6px);
+    top: calc(var(--rail-tail-y, -999px) - 6px);
+    width: 12px;
+    height: 12px;
+    background: var(--b3-theme-background, #fff);
+    border-left: 1px solid color-mix(in srgb, var(--b3-theme-on-background, #1f2329) 16%, transparent);
+    border-top: 1px solid color-mix(in srgb, var(--b3-theme-on-background, #1f2329) 16%, transparent);
+    border-radius: 2px 0 0 0;
+    /* 压在抽屉**之上**（比 --rz-popover 高一层）：它同色不透明，
+       正好把抽屉那条直边在尖的位置盖掉，看起来才是「卡片长出一个角」；
+       放在下面则会被抽屉的 1px 描边横切一刀，变成悬空的一个「〈」。 */
+    z-index: calc(var(--rz-popover) + 1);
+    pointer-events: none;
+  }
+  /* 阅读助手是整列停靠（不是浮层）：竖条贴右时它会整块盖住竖条，
+     往左让出竖条宽度 + 8 的呼吸位；手机全屏态（--overlay）不动。 */
+  .reader-view.rail-on[data-rail-dock="right"] .reader-ai-dock:not(.reader-ai-dock--overlay) {
+    right: 56px;
+  }
+  /* 浮层打开期间让开进度发丝线：它走竖条外侧 +7px，正好穿过尾巴的尖。
+     用 opacity 而不是 display —— 关掉不回收那 9px 空档（否则浮层会横跳）。 */
+  .reader-view.rail-on[data-rail-pop="on"] :global(.rail-prog) {
+    opacity: 0;
+  }
+  /* 三角朝向：方块的两个描边边都朝外那个角，转 90° 就换一条边 */
+  .rail-pop-tail[data-side="left"] { transform: rotate(-45deg); }
+  .rail-pop-tail[data-side="right"] { transform: rotate(135deg); }
+  .rail-pop-tail[data-side="top"] { transform: rotate(45deg); }
+  .rail-pop-tail[data-side="bottom"] { transform: rotate(225deg); }
+  /* 设置面板是模态外壳（.rwd-backdrop z-index:40），尾巴默认在 --rz-popover+1(=3)
+     会被它整个盖住（表现为「面板贴上了，但小啾啾不见了」）。抬到 41：
+     它同色不透明，正好盖住面板靠竖条那条边的 12px，看起来才是卡片长出的角。 */
+  .reader-view.rail-on[data-rail-pop-key="settings"] .rail-pop-tail {
+    z-index: 41;
+  }
+  /* 竖条模式下面板自己的旧角标（顶栏时代的上边三角）一律让位 */
+  .reader-view.rail-on .reader-toc::before,
+  .reader-view.rail-on .reader-marks::before,
+  .reader-view.rail-on .reader-search::before {
+    display: none;
+  }
+  /* 从竖条那侧「长出来」：方向跟着吸附边走 */
+  @keyframes rail-pop-in {
+    from { opacity: 0; transform: var(--rail-pop-from, translateY(-6px)) scale(0.97); }
+    to   { opacity: 1; transform: none; }
+  }
+  .reader-view.rail-on[data-rail-dock="left"] { --rail-pop-from: translateX(-6px); }
+  .reader-view.rail-on[data-rail-dock="right"] { --rail-pop-from: translateX(6px); }
+  .reader-view.rail-on[data-rail-dock="top"] { --rail-pop-from: translateY(-6px); }
+  .reader-view.rail-on[data-rail-dock="bottom"] { --rail-pop-from: translateY(6px); }
   @media (prefers-reduced-motion: reduce) {
     .reader-toolbar-floating {
       transition: none;
@@ -18928,57 +19329,6 @@ import { getLogger } from "../core/logger.ts";
     opacity: 1;
     r: 3.5;
   }
-  /* 左右悬浮翻页箭头：半透明默认态，hover/focus 提升；按住连翻 */
-  .reader-side-tap {
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    /* 2026-08-24 修复：z-index 从 35 降到 1，避免压住思源原生 UI */
-    z-index: 1;
-  }
-  .reader-side-arrow {
-    position: absolute;
-    top: 50%;
-    transform: translateY(-50%);
-    width: 34px;
-    height: 52px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid transparent;
-    border-radius: 10px;
-    background: var(--b3-theme-background, rgba(255, 255, 255, 0.9));
-    color: var(--b3-theme-on-surface-light, #888);
-    opacity: 0.3;
-    cursor: pointer;
-    pointer-events: auto;
-    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.12);
-  }
-  .reader-side-left {
-    left: 6px;
-  }
-  .reader-side-right {
-    right: 6px;
-  }
-  .reader-side-arrow:hover,
-  .reader-side-arrow:focus-visible {
-    opacity: 0.95;
-    color: var(--b3-theme-primary, #378add);
-    border-color: var(--b3-theme-primary, #378add);
-    background: var(--b3-theme-background, #fff);
-  }
-  .reader-side-arrow:active {
-    transform: translateY(-50%) scale(0.92);
-  }
-  .reader-side-arrow:focus {
-    outline: none;
-  }
-  .reader-side-arrow:focus-visible {
-    outline: 2px solid var(--b3-theme-primary, #378add);
-    outline-offset: 2px;
-  }
-  /* 窄屏隐藏箭头 —— 见下方「按设备类」那条（原 @media (max-width:479px) 已删除：
-     479/480 差 1px 是纯历史遗留，且判据本应是「是否触屏」而不是屏宽）。 */
   /* 设置面板：开关行 + 开关 */
   .reader-setting-toggle-row {
     justify-content: space-between;
@@ -19241,16 +19591,6 @@ import { getLogger } from "../core/logger.ts";
     width: 5px;
     height: 5px;
     margin-top: 4px;
-  }
-  /* 2026-11-19 P1-11：翻页悬浮箭头在 481–600px 也隐藏。
-     原来只有 `@media (max-width:479px)` 一条，而「触屏靠滑动翻页」这个理由
-     与宽度无关、与**是否触屏**有关 —— 481–600px 的大屏手机上箭头仍在，
-     而且是 opacity:.3 的幽灵按钮（既糊在正文上又容易被误点）。
-     改判据为设备类（JS 侧 isMobile 口径），与抽屉/长按菜单同一口径。
-     桌面窄窗（可能 500px 宽但用鼠标）不再被误伤。 */
-  .reader-view.re-phone .reader-side-tap,
-  .reader-view.re-large-phone .reader-side-tap {
-    display: none;
   }
   /* 2026-10-25 移动端适配 B3：手机上中心点按 toggle 是主路径，栏内点击目标已在
      coarse 指针媒体查询里放大；这里只保留极小屏的工具栏紧凑化。 */

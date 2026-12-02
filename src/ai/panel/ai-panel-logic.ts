@@ -158,6 +158,10 @@ export interface AiChatContextNote {
   /** 本轮实际注入的知识区字数（P2） */
   knowledgeChars?: number;
   knowledgeTitle?: string;
+  /** 实际注入的篇数（多篇挂载时回执只显示这个） */
+  knowledgeDocs?: number;
+  /** snippets = 检索片段；full = 整篇拼接 */
+  knowledgeMode?: "snippets" | "full";
   knowledgeTruncated?: boolean;
 }
 
@@ -260,6 +264,7 @@ function normalizeContextNote(raw: any): AiChatContextNote | undefined {
     "chars",
     "paragraphs",
     "knowledgeChars",
+    "knowledgeDocs",
     "rangeFrom",
     "rangeTo",
     "rangeChapters",
@@ -282,6 +287,7 @@ function normalizeContextNote(raw: any): AiChatContextNote | undefined {
   if (typeof raw.knowledgeTitle === "string" && raw.knowledgeTitle.trim()) {
     out.knowledgeTitle = raw.knowledgeTitle.trim().slice(0, 200);
   }
+  if (raw.knowledgeMode === "snippets" || raw.knowledgeMode === "full") out.knowledgeMode = raw.knowledgeMode;
   if (typeof raw.truncated === "boolean") out.truncated = raw.truncated;
   if (typeof raw.knowledgeTruncated === "boolean") out.knowledgeTruncated = raw.knowledgeTruncated;
   return Object.keys(out).length ? out : undefined;
@@ -838,7 +844,12 @@ export function contextReceipt(note: AiChatContextNote | null | undefined): stri
   }
   if (note.chars) parts.push(`${note.chars.toLocaleString()} 字`);
   if (note.truncated) parts.push("已截断");
-  if (note.knowledgeChars) parts.push(`知识区 ${note.knowledgeChars.toLocaleString()} 字`);
-  if (note.knowledgeTruncated) parts.push("知识区已截断");
+  if (note.knowledgeChars) {
+    const docs = note.knowledgeDocs || 1;
+    parts.push(
+      `资料 ${docs} 篇 · ${note.knowledgeChars.toLocaleString()} 字（${note.knowledgeMode === "snippets" ? "检索片段" : "整篇"}）`,
+    );
+  }
+  if (note.knowledgeTruncated) parts.push("资料已截断");
   return parts.join(" · ");
 }

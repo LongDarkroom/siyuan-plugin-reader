@@ -836,6 +836,27 @@ export const TABS: TabDef[] = [
           { path: "layout.showFooter", label: t("显示剩余章节"), ctrl: "switch" },
         ],
       },
+      {
+        // 2026-12-02：桌面档把上下栏合并成一条左侧常驻工具竖条
+        //（SideRail.svelte，方案见 docs/左侧功能竖条-实施方案-2026-12-02.md）。
+        // 关掉就退回原来的上下栏；手机档不渲染竖条，不受这个开关影响。
+        title: t("阅读工具条"),
+        rows: [
+          {
+            path: "layout.railEnabled",
+            label: t("左侧功能条"),
+            ctrl: "switch",
+            hint: t("竖条替代上下栏"),
+          },
+          {
+            path: "layout.progressHairline",
+            label: t("进度发丝线"),
+            ctrl: "switch",
+            hint: t("竖条外侧的进度细线"),
+            showIf: (s) => s.layout?.railEnabled !== false,
+          },
+        ],
+      },
     ],
   },
 

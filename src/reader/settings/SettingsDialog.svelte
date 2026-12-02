@@ -34,6 +34,17 @@
 
   /** 是否打开 */
   export let open = false;
+  /**
+   * 是否「贴着按钮弹」（2026-12-02）。
+   *
+   * 竖条模式下 ⚙ 是竖条上的一枚按钮，面板若仍居中于全屏，视觉上跟按钮没有关系。
+   * 打开后由 ReaderView 的 placeRailPopover 把 `--rail-pop-x/y` 写进根节点，
+   * 本组件只负责挂上 `.rail-anchored` 类让 CSS 改用那套落点（含小啾啾）。
+   *
+   * ⚠️ 锚定态**没有遮罩**（pointer-events:none）：设置按钮就在竖条上，
+   *    遮罩一铺，用户点「目录」得先点两下。点空白关闭由宿主兜（见 closeSettingsDialog）。
+   */
+  export let anchored = false;
   /** 打开时聚焦的 Tab key（null=沿用上次/默认第一个）。双语设置入口用它直达「双语翻译」Tab */
   export let initialTab: string | null = null;
   /**
@@ -615,7 +626,7 @@
 
 {#if open}
   <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
-  <div class="rwd-backdrop" on:click={onBackdrop}>
+  <div class="rwd-backdrop" class:rail-anchored={anchored} on:click={onBackdrop}>
     <div
       class="rwd-panel"
       bind:this={panelEl}

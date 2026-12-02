@@ -37,10 +37,20 @@
   } from "./ai-mindmap.ts";
   import DocTreePickerPage from "../../reader/settings/DocTreePickerPage.svelte";
   import {
-    loadKnowledgeSource,
-    saveKnowledgeSource,
-    buildKnowledgePrompt,
-    type KnowledgeSource,
+    loadKnowledgeDocs,
+    saveKnowledgeDocs,
+    normalizeKnowledgeDoc,
+    enabledKnowledgeDocs,
+    extractKnowledgeKeywords,
+    groupKnowledgeHits,
+    hasEnoughSnippets,
+    buildKnowledgeSnippetPrompt,
+    buildKnowledgeDocsPrompt,
+    KNOWLEDGE_MAX_DOCS,
+    KNOWLEDGE_FULL_FALLBACK_DOCS,
+    type KnowledgeDoc,
+    type KnowledgeDocBody,
+    type KnowledgePayload,
   } from "./ai-knowledge.ts";
   import {
     buildNotePlanRequest,
@@ -225,9 +235,19 @@
   export let onLocate: ((quote: string, sectionIndex?: number) => Promise<any> | void) | undefined = undefined;
   /** 阅读器只读工具宿主；缺省则不启用工具循环（只靠预注入的当前章上下文） */
   export let getReaderToolHost: (() => ReaderToolHost | null) | undefined = undefined;
-  /** 读知识区文档 Markdown（宿主 → exportMdContent；缺省则知识区功能不可用） */
+  /** 读单篇资料文档的 Markdown（宿主 → exportMdContent；检索没命中时的整篇回退用） */
   export let readKnowledge:
-    | ((src: KnowledgeSource) => Promise<{ ok: boolean; markdown?: string; error?: string }>)
+    | ((src: KnowledgeDoc) => Promise<{ ok: boolean; markdown?: string; error?: string }>)
+    | undefined = undefined;
+  /**
+   * 在挂载的资料文档里按关键词捞命中块（宿主 → /api/query/sql）。
+   * 缺省或失败时自动退回整篇注入 —— 检索是加速手段，不是必要条件。
+   */
+  export let searchKnowledge:
+    | ((
+        keywords: string[],
+        docIds: string[],
+      ) => Promise<{ ok: boolean; rows?: Array<{ docId: string; content: string }>; error?: string }>)
     | undefined = undefined;
   /** 解析本书的笔记落点（宿主 → resolveExportTargetAsync）；只读不写 */
   export let resolveNoteTarget: (() => Promise<NoteTargetInfo>) | undefined = undefined;
@@ -364,6 +384,10 @@
 
   let composer: any = undefined;
   let composerHasText = false;
+  // 输入草稿：AiComposer 的文字在 contenteditable DOM 里，而整个对话区包在
+  // `{#if tab === "chat"}` 里 —— 切到「笔记」页签会把输入框销毁，切回来是全新空框。
+  // 草稿存在这里，重建时灌回去。
+  let composerDraft = "";
   let threadEl: HTMLDivElement | undefined = undefined;
   let stickBottom = true;
 
@@ -379,9 +403,10 @@
 
   let cred: AiCredentialView = toAiCredentialView(null);
 
-  /* ---------- P2：知识区 / 笔记方案 ---------- */
-  let knowledge: KnowledgeSource | null = null;
-  /** P4：本轮是否附带知识区（会话内临时开关，不写存储） */
+  /* ---------- P2：资料文档 / 笔记方案 ---------- */
+  /** 挂载到本书的思源文档（顺序即优先级），在「笔记」页签里管理 */
+  let knowledgeDocs: KnowledgeDoc[] = [];
+  /** P4：本轮是否附带资料（会话内临时开关，不写存储） */
   let knowledgeOn = true;
   /** P4：上下文范围（本页/本章），默认跟随面板偏好 */
   let contextScope: AiContextScope = "chapter";
@@ -553,8 +578,8 @@
   function applyLoadedState(id: string): void {
     const active = activeSessionOf(sessionState);
     messages = active ? active.messages.slice() : [];
-    knowledge = loadKnowledgeSource(storage(), id);
-    knowledgeOn = !!knowledge;
+    knowledgeDocs = loadKnowledgeDocs(storage(), id);
+    knowledgeOn = knowledgeDocs.length > 0;
     showHistory = false;
     historyQuery = "";
     resetTransientUi();
@@ -861,18 +886,18 @@
     pendingQuote = null;
     composer?.clear?.();
 
-    // 本轮的上下文范围与知识区开关先落在用户消息上：即便读取失败/回退，
+    // 本轮的上下文范围与资料开关先落在用户消息上：即便读取失败/回退，
     // 重新生成时也能按用户当时的意图重放。
     const requestedScope: AiTurnScope = activeTurnScope();
     const requestedRange = readRange ? { ...readRange } : null;
-    const effectiveKnowledge = knowledgeOn ? knowledge : null;
+    const effectiveKnowledge = knowledgeOn ? enabledKnowledgeDocs(knowledgeDocs) : [];
     const userMsg: AiChatMessage = {
       id: newMessageId(),
       role: "user",
       content: question,
       createdAt: Date.now(),
       scope: requestedScope,
-      useKnowledge: !!effectiveKnowledge,
+      useKnowledge: effectiveKnowledge.length > 0,
     };
     if (requestedRange) userMsg.range = requestedRange;
     if (quote) userMsg.quote = quote;
@@ -1197,7 +1222,7 @@
     const question = userMsg.content;
     const quote = userMsg.quote || null;
     const requestedScope = normalizeTurnScope(userMsg.scope);
-    const effectiveKnowledge = userMsg.useKnowledge === false ? null : knowledge;
+    const effectiveKnowledge = userMsg.useKnowledge === false ? [] : enabledKnowledgeDocs(knowledgeDocs);
     // 本轮工具在开始时就定格：流式途中再勾选/取消只影响下一轮
     const turnTools = liveTools.slice();
     const annotateOn = turnTools.includes("annotate") && !!applyAnnotations;
@@ -1316,6 +1341,8 @@
     ).trim();
     let knowledgeChars = 0;
     let knowledgeTruncated = false;
+    let knowledgeCount = 0;
+    let knowledgeSnippetMode = false;
 
     // 2) 组装请求（宿主可用时追加工具说明，让模型知道能自己翻书）
     // 工具依赖阅读器实例：查看历史时没有实例，不能给工具，否则模型会调空
@@ -1358,29 +1385,52 @@
     const toolPrompt = buildToolPrompt(turnTools);
     if (toolPrompt) systemPrompt += "\n\n" + toolPrompt;
 
-    // 2.5) 知识区：用户选定的思源笔记作为背景资料（读取失败不阻断问答）
-    if (effectiveKnowledge) {
+    // 2.5) 资料文档：先按关键词检索命中片段，检索不到才整篇注入（失败不阻断问答）
+    if (effectiveKnowledge.length) {
       let why = "";
+      let payload: KnowledgePayload | null = null;
       try {
-        const kr = readKnowledge ? await readKnowledge(effectiveKnowledge) : { ok: false, error: t("知识区读取未就绪") };
-        if (kr?.ok && kr.markdown) {
-          const payload = buildKnowledgePrompt(effectiveKnowledge, kr.markdown, prefs.knowledgeChars);
-          if (payload.text) {
-            systemPrompt += "\n\n" + payload.text;
-            knowledgeChars = payload.chars;
-            knowledgeTruncated = payload.truncated;
+        const kws = extractKnowledgeKeywords(question);
+        if (kws.length && searchKnowledge) {
+          const sr = await searchKnowledge(kws, effectiveKnowledge.map((d) => d.docId));
+          if (sr?.ok) {
+            const groups = groupKnowledgeHits(sr.rows, effectiveKnowledge, kws);
+            if (hasEnoughSnippets(groups)) payload = buildKnowledgeSnippetPrompt(groups, prefs.knowledgeChars);
           } else {
-            why = t("文档内容为空");
+            why = sr?.error || t("读取失败");
           }
-        } else {
-          why = kr?.error || t("读取失败");
+        }
+        if (!payload) {
+          // 整篇回退：只导前 KNOWLEDGE_FULL_FALLBACK_DOCS 篇（导出整篇是重活，注入侧本来也只用这些）；
+          // 并发导出，单篇失败只少一篇，不带走整轮资料
+          const bodies = await Promise.all(effectiveKnowledge.slice(0, KNOWLEDGE_FULL_FALLBACK_DOCS).map(async (doc): Promise<KnowledgeDocBody | null> => {
+            try {
+              const kr = readKnowledge ? await readKnowledge(doc) : { ok: false, error: t("资料读取未就绪") };
+              if (kr?.ok && kr.markdown) return { doc, markdown: kr.markdown };
+              why = kr?.error || t("读取失败");
+            } catch (e: any) {
+              logSwallow(e, "AiPanel.svelte · send · readKnowledge", "warn");
+              why = e?.message || String(e);
+            }
+            return null;
+          }));
+          payload = buildKnowledgeDocsPrompt(bodies.filter(Boolean) as KnowledgeDocBody[], prefs.knowledgeChars);
+        }
+        if (payload.text) {
+          systemPrompt += "\n\n" + payload.text;
+          knowledgeChars = payload.chars;
+          knowledgeTruncated = payload.truncated;
+          knowledgeCount = payload.docs;
+          knowledgeSnippetMode = payload.mode === "snippets";
+        } else if (!why) {
+          why = t("文档内容为空");
         }
       } catch (e: any) {
-        logSwallow(e, "AiPanel.svelte · send · readKnowledge", "warn");
+        logSwallow(e, "AiPanel.svelte · send · knowledge", "warn");
         why = e?.message || String(e);
       }
       if (why && !knowledgeChars) {
-        const msg = t("未能读取知识区（{why}），本次回答不含知识区", { why });
+        const msg = t("未能读取资料（{why}），本次回答不含资料", { why });
         notice = notice ? `${notice}；${msg}` : msg;
       }
     }
@@ -1549,7 +1599,10 @@
     }
     if (knowledgeChars) {
       note.knowledgeChars = knowledgeChars;
-      note.knowledgeTitle = effectiveKnowledge?.docTitle || undefined;
+      note.knowledgeDocs = knowledgeCount;
+      note.knowledgeMode = knowledgeSnippetMode ? "snippets" : "full";
+      // 单篇才记标题：多篇时标题列在回执里放不下，用户看「资料」页签
+      note.knowledgeTitle = knowledgeCount === 1 ? effectiveKnowledge[0]?.docTitle || undefined : undefined;
       note.knowledgeTruncated = knowledgeTruncated;
     }
     if (Object.keys(note).length) done.context = note;
@@ -2170,20 +2223,77 @@
     previewStyle = `left:${Math.round(left)}px;top:${Math.round(Math.max(8, top))}px;width:${Math.round(w)}px;max-height:${Math.round(h)}px`;
   }
 
-  /* ============================ 知识区 ============================ */
+  /* ============================ 资料文档 ============================ */
 
-  function onKnowledgePicked(p: { docId: string; docTitle?: string; notebookName?: string } | null): void {
+  function persistKnowledgeDocs(): void {
+    saveKnowledgeDocs(storage(), sessionBookId, knowledgeDocs);
+  }
+
+  function openKnowledgePicker(): void {
+    showKnowledgePicker = true;
+  }
+
+  /**
+   * 选择器回传：批量给数组（勾选顺序 = 挂载顺序），单选给对象也照收。
+   * 名额在这里再卡一次 —— 树上的 maxPick 只是提前拦住，粘贴 ID 绕过时也不能超上限。
+   * 已挂载的静默跳过（树上本来就标了「已添加」），只有被上限砍掉才说明。
+   */
+  function onKnowledgePicked(p: KnowledgeDoc | KnowledgeDoc[] | null): void {
     showKnowledgePicker = false;
-    if (!p?.docId) return;
-    knowledge = { docId: p.docId, docTitle: p.docTitle, notebookName: p.notebookName };
+    const list = Array.isArray(p) ? p : p ? [p] : [];
+    const known = new Set(knowledgeDocs.map((d) => d.docId));
+    const fresh: KnowledgeDoc[] = [];
+    for (const raw of list) {
+      const doc = normalizeKnowledgeDoc(raw);
+      if (!doc || known.has(doc.docId)) continue;
+      known.add(doc.docId);
+      fresh.push(doc);
+    }
+    if (!fresh.length) {
+      if (list.length) notice = t("这些文档已经挂载了");
+      return;
+    }
+    const add = fresh.slice(0, Math.max(0, KNOWLEDGE_MAX_DOCS - knowledgeDocs.length));
+    if (!add.length) {
+      notice = t("资料文档最多挂 {n} 篇，请先移除一些", { n: KNOWLEDGE_MAX_DOCS });
+      return;
+    }
+    knowledgeDocs = [...knowledgeDocs, ...add];
     knowledgeOn = true;
-    saveKnowledgeSource(storage(), sessionBookId, knowledge);
+    persistKnowledgeDocs();
+    if (add.length < fresh.length) {
+      notice = t("资料文档最多挂 {n} 篇，本次只添加前 {m} 篇", { n: KNOWLEDGE_MAX_DOCS, m: add.length });
+    }
+  }
+
+  function removeKnowledgeDoc(docId: string): void {
+    knowledgeDocs = knowledgeDocs.filter((d) => d.docId !== docId);
+    knowledgeOn = knowledgeDocs.length > 0;
+    persistKnowledgeDocs();
+  }
+
+  /** 单篇临时停用（保留在列表里，不删） */
+  function toggleKnowledgeDoc(docId: string): void {
+    knowledgeDocs = knowledgeDocs.map((d) => (d.docId === docId ? { ...d, enabled: d.enabled === false } : d));
+    persistKnowledgeDocs();
+  }
+
+  /** 整列是否都启用（决定顶栏按钮写「全部启用」还是「全部停用」） */
+  function allKnowledgeEnabled(): boolean {
+    return knowledgeDocs.every((d) => d.enabled !== false);
+  }
+
+  /** 批量启停：几十篇时逐篇点不现实。全停用顺手关掉总开关，否则 chip 会显示「附带 0 篇」 */
+  function setAllKnowledgeDocs(enabled: boolean): void {
+    knowledgeDocs = knowledgeDocs.map((d) => ({ ...d, enabled }));
+    knowledgeOn = enabled && knowledgeDocs.length > 0;
+    persistKnowledgeDocs();
   }
 
   function clearKnowledge(): void {
-    knowledge = null;
+    knowledgeDocs = [];
     knowledgeOn = false;
-    saveKnowledgeSource(storage(), sessionBookId, null);
+    persistKnowledgeDocs();
   }
 
   /** 快捷上下文：本页 / 本章（偏好持久化，跨书沿用；显式点选会清掉目录范围） */
@@ -2260,13 +2370,27 @@
     readRange = null;
   }
 
-  /** @笔记 chip：没选文档时先选；已选则切换本轮是否附带 */
+  /** @资料 chip：没挂载时先去选文档；已挂载则切换本轮是否附带 */
   function onKnowledgeChip(): void {
-    if (!knowledge) {
-      showKnowledgePicker = true;
+    if (!knowledgeDocs.length) {
+      openKnowledgePicker();
       return;
     }
     knowledgeOn = !knowledgeOn;
+  }
+
+  /** chip 上的资料标签：一篇报标题，多篇报数量（面板窄，列不出那么多名字） */
+  function chipKnowledgeLabel(): string {
+    if (!knowledgeDocs.length) return t("笔记");
+    if (knowledgeDocs.length === 1) return knowledgeDocs[0].docTitle || knowledgeDocs[0].docId;
+    return t("{n} 篇资料", { n: knowledgeDocs.length });
+  }
+
+  /** 底部状态条的资料提示：空串 = 不占位（没挂载或已关闭） */
+  function knowledgeHint(): string {
+    if (!knowledgeOn) return "";
+    const n = enabledKnowledgeDocs(knowledgeDocs).length;
+    return n ? t("资料 {n} 篇", { n }) : "";
   }
 
   /* ============================ 本轮工具 ============================ */
@@ -3463,19 +3587,19 @@
           {/if}
           <button
             class="ai-ctx-chip ai-ctx-note"
-            class:on={!!knowledge && knowledgeOn}
-            class:empty={!knowledge}
-            aria-pressed={!!knowledge && knowledgeOn}
-            title={!knowledge
-              ? t("选择一篇思源笔记作为背景资料")
-              : knowledgeOn
-                ? t("本轮附带知识区《{title}》，点击关闭", { title: knowledge.docTitle || knowledge.docId })
-                : t("知识区已关闭，点击重新附带")}
+            class:on={knowledgeDocs.length > 0 && knowledgeOn}
+            class:empty={!knowledgeDocs.length}
+            aria-pressed={knowledgeDocs.length > 0 && knowledgeOn}
+            title={knowledgeDocs.length
+              ? (knowledgeOn
+                ? t("本轮附带 {n} 篇资料，点击关闭", { n: enabledKnowledgeDocs(knowledgeDocs).length })
+                : t("资料已关闭，点击重新附带"))
+              : t("选择一篇思源笔记作为背景资料")}
             on:click={onKnowledgeChip}
           >
             <span class="ai-ctx-at" aria-hidden="true">@</span>
-            <span class="ai-ctx-note-title">{knowledge?.docTitle || t("笔记")}</span>
-            {#if knowledge}<span class="ai-ctx-dot" class:on={knowledgeOn} aria-hidden="true"></span>{/if}
+            <span class="ai-ctx-note-title">{chipKnowledgeLabel()}</span>
+            {#if knowledgeDocs.length}<span class="ai-ctx-dot" class:on={knowledgeOn} aria-hidden="true"></span>{/if}
           </button>
         </div>
       </div>
@@ -3541,6 +3665,8 @@
       <AiComposer
         bind:this={composer}
         bind:hasText={composerHasText}
+        initialText={composerDraft}
+        onText={(v) => (composerDraft = v)}
         {sendShortcut}
         placeholder={!isAiReady(cred)
           ? t("请先在设置里配置 AI 模型")
@@ -3599,12 +3725,12 @@
         </button>
         {#if readCtx}
           <span class="ai-ctx-hint" title={t("每次提问附带所选范围正文，超出上限自动截断")}>
-            {scopeSummary()} · {prefs.contextChars.toLocaleString()}{t(" 字")}{#if knowledge && knowledgeOn} · {t("知识区")}{/if}
+            {scopeSummary()} · {prefs.contextChars.toLocaleString()}{t(" 字")}{#if knowledgeHint()} · {knowledgeHint()}{/if}
           </span>
         {:else if hasBook}
-          <span class="ai-ctx-hint" title={t("查看历史模式不读取正文，回答只依据对话本身")}>{t("未接入正文")}{#if knowledge && knowledgeOn} · {t("知识区")}{/if}</span>
-        {:else if knowledge && knowledgeOn}
-          <span class="ai-ctx-hint">{t("知识区")}</span>
+          <span class="ai-ctx-hint" title={t("查看历史模式不读取正文，回答只依据对话本身")}>{t("未接入正文")}{#if knowledgeHint()} · {knowledgeHint()}{/if}</span>
+        {:else if knowledgeHint()}
+          <span class="ai-ctx-hint">{knowledgeHint()}</span>
         {/if}
         <span class="ai-bar-spacer"></span>
         <button
@@ -3627,25 +3753,72 @@
     </div>
   {:else}
     <div class="ai-settings ai-notes">
-      {#if !savedNotes.length}
-        <div class="ai-notes-empty">
-          <div class="ai-empty-mark" aria-hidden="true">✦</div>
-          <div class="ai-empty-title">{t("还没有存过笔记")}</div>
-          <div class="ai-empty-sub">{t("回答下方的「存为笔记」写入思源后，会出现在这里。")}</div>
+      <section class="ai-notes-group">
+        <div class="ai-notes-head">
+          <span class="ai-notes-title">{t("资料文档")}</span>
+          {#if knowledgeDocs.length}<span class="ai-notes-sub">{t("{n} 篇", { n: knowledgeDocs.length })}</span>{/if}
+          <span class="ai-bar-spacer"></span>
+          {#if knowledgeDocs.length > 1}
+            <button class="ai-notes-add" on:click={() => setAllKnowledgeDocs(!allKnowledgeEnabled())}>
+              {allKnowledgeEnabled() ? t("全部停用") : t("全部启用")}
+            </button>
+          {/if}
+          <button
+            class="ai-notes-add"
+            title={knowledgeDocs.length >= KNOWLEDGE_MAX_DOCS
+              ? t("最多挂载 {n} 篇", { n: KNOWLEDGE_MAX_DOCS })
+              : t("挂载一篇思源文档")}
+            disabled={knowledgeDocs.length >= KNOWLEDGE_MAX_DOCS}
+            on:click={openKnowledgePicker}
+          >+ {t("添加")}</button>
         </div>
-      {:else}
-        {#each savedNotes as n (n.messageId)}
-          <button class="ai-note-item" on:click={() => openNote(n.note)}>
-            <span class="ai-note-item-main">
-              <span class="ai-note-item-title">{n.note.title || t("笔记")}</span>
-              <span class="ai-note-item-sub">
-                {n.sessionTitle || t("新对话")} · {n.note.docTitle || n.note.docId || ""}
+        {#if !knowledgeDocs.length}
+          <div class="ai-notes-empty">
+            <div class="ai-empty-mark" aria-hidden="true">✦</div>
+            <div class="ai-empty-title">{t("还没有挂载资料文档")}</div>
+            <div class="ai-empty-sub">{t("挂载后，助手会按提问关键词从这些笔记里捞相关段落一起回答。")}</div>
+          </div>
+        {:else}
+          {#each knowledgeDocs as d (d.docId)}
+            <div class="ai-doc-item" class:off={d.enabled === false}>
+              <button
+                class="ai-doc-item-main"
+                title={d.enabled === false ? t("已停用，点击恢复附带") : t("点击停用（不删除）")}
+                aria-pressed={d.enabled !== false}
+                on:click={() => toggleKnowledgeDoc(d.docId)}
+              >
+                <span class="ai-doc-check" class:on={d.enabled !== false} aria-hidden="true"></span>
+                <span class="ai-doc-title">{d.docTitle || t("未命名笔记")}</span>
+                {#if d.notebookName}<span class="ai-doc-sub">{d.notebookName}</span>{/if}
+              </button>
+              <button class="ai-doc-open" title={t("在思源中打开")} on:click={() => openBlockById(d.docId)}>↗</button>
+              <button class="ai-doc-x" title={t("移除")} on:click={() => removeKnowledgeDoc(d.docId)}>×</button>
+            </div>
+          {/each}
+        {/if}
+      </section>
+
+      <section class="ai-notes-group">
+        <div class="ai-notes-head">
+          <span class="ai-notes-title">{t("存为笔记")}</span>
+          {#if savedNotes.length}<span class="ai-notes-sub">{t("{n} 条", { n: savedNotes.length })}</span>{/if}
+        </div>
+        {#if !savedNotes.length}
+          <div class="ai-notes-hint">{t("回答下方的「存为笔记」写入思源后，会出现在这里。")}</div>
+        {:else}
+          {#each savedNotes as n (n.messageId)}
+            <button class="ai-note-item" on:click={() => openNote(n.note)}>
+              <span class="ai-note-item-main">
+                <span class="ai-note-item-title">{n.note.title || t("笔记")}</span>
+                <span class="ai-note-item-sub">
+                  {n.sessionTitle || t("新对话")} · {n.note.docTitle || n.note.docId || ""}
+                </span>
               </span>
-            </span>
-            <span class="ai-note-item-date">{noteDate(n.note.at || 0)}</span>
-          </button>
-        {/each}
-      {/if}
+              <span class="ai-note-item-date">{noteDate(n.note.at || 0)}</span>
+            </button>
+          {/each}
+        {/if}
+      </section>
     </div>
   {/if}
 
@@ -3680,9 +3853,12 @@
   {#if showKnowledgePicker}
     <DocTreePickerPage
       standalone
-      title={t("选择知识区文档")}
+      multi
+      title={t("挂载资料文档")}
       mode="default"
-      activeId={knowledge?.docId || ""}
+      existingIds={knowledgeDocs.map((d) => d.docId)}
+      maxPick={Math.max(0, KNOWLEDGE_MAX_DOCS - knowledgeDocs.length)}
+      confirmLabel={t("确定添加")}
       onPick={onKnowledgePicked}
       onClose={() => (showKnowledgePicker = false)}
     />
@@ -3693,7 +3869,11 @@
       getSettings={getAiSettings}
       {prefs}
       general={!readCtx}
-      {knowledge}
+      {knowledgeDocs}
+      onManageKnowledge={() => {
+        settingsOpen = false;
+        tab = "notes";
+      }}
       saveSettings={saveAiSettings}
       savePrefs={applyPrefsFromDialog}
       onClose={() => (settingsOpen = false)}
@@ -6341,6 +6521,156 @@
     font-size: 11px;
     color: var(--re-ai-muted);
     font-variant-numeric: tabular-nums;
+  }
+  .ai-notes-group + .ai-notes-group {
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid var(--re-ai-line);
+  }
+  .ai-notes-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 9px;
+  }
+  .ai-notes-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--re-ai-muted);
+  }
+  .ai-notes-sub {
+    font-size: 11px;
+    color: var(--re-ai-faint);
+    font-variant-numeric: tabular-nums;
+  }
+  .ai-notes-add {
+    flex: none;
+    padding: 4px 10px;
+    border: 1px solid var(--re-ai-line);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--re-ai-ink);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }
+  .ai-notes-add:hover:not(:disabled) {
+    border-color: var(--re-ai-accent);
+    color: var(--re-ai-accent);
+  }
+  .ai-notes-add:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .ai-notes-hint {
+    padding: 2px 2px 4px;
+    font-size: 11.5px;
+    line-height: 1.6;
+    color: var(--re-ai-faint);
+  }
+  .ai-doc-item {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    margin-bottom: 6px;
+    padding-right: 4px;
+    border: 1px solid var(--re-ai-line);
+    border-radius: 10px;
+    background: var(--re-ai-card);
+    transition: border-color 0.15s ease, opacity 0.15s ease;
+  }
+  .ai-doc-item:hover {
+    border-color: var(--re-ai-accent);
+  }
+  .ai-doc-item.off {
+    opacity: 0.6;
+  }
+  .ai-doc-item-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 6px 9px 11px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .ai-doc-check {
+    position: relative;
+    flex: none;
+    width: 14px;
+    height: 14px;
+    border: 1.5px solid var(--re-ai-faint);
+    border-radius: 4px;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+  }
+  .ai-doc-check.on {
+    border-color: var(--re-ai-accent);
+    background: var(--re-ai-accent);
+  }
+  .ai-doc-check.on::after {
+    content: "";
+    position: absolute;
+    left: 4px;
+    top: 1px;
+    width: 3px;
+    height: 6px;
+    border: solid var(--b3-theme-on-primary, #fff);
+    border-width: 0 1.6px 1.6px 0;
+    transform: rotate(40deg);
+  }
+  .ai-doc-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 12.5px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ai-doc-sub {
+    flex: none;
+    max-width: 38%;
+    font-size: 11px;
+    color: var(--re-ai-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ai-doc-open,
+  .ai-doc-x {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    display: grid;
+    place-items: center;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--re-ai-muted);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    transition: color 0.15s ease, background-color 0.15s ease;
+  }
+  .ai-doc-open:hover {
+    color: var(--re-ai-accent);
+    background: var(--re-ai-accent-soft);
+  }
+  .ai-doc-x:hover {
+    color: var(--b3-error-color, #d05a5a);
+    background: var(--re-ai-accent-soft);
+  }
+  /* 触屏没有 hover，图标按钮要能按得住 */
+  @media (hover: none) {
+    .ai-doc-open,
+    .ai-doc-x {
+      width: 32px;
+      height: 32px;
+    }
   }
 
   /* ---------- P3：手机全屏覆盖层 ---------- */

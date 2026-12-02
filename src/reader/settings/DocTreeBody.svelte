@@ -20,6 +20,18 @@
   export let notebooks: { id: string; name: string }[] = [];
   export let manualId = "";
   export let showManual = false;
+  /** 多选模式（见 DocTreePickerPage 头注） */
+  export let multi = false;
+  /** multi：已勾选的文档 id */
+  export let pickedIds: Set<string> = new Set();
+  /** multi：已挂载、不可重复勾选的文档 id */
+  export let existingSet: Set<string> = new Set();
+  /** multi：文件夹的整簇勾选态（hpath → all/some） */
+  export let folderStates: Map<string, "all" | "some"> = new Map();
+  /** multi：已勾篇数（状态条显示） */
+  export let pickedCount = 0;
+  /** multi：超限提示 */
+  export let limitNote = "";
 
   export let matchSet: () => Set<string> | null = () => null;
   export let filteredRoots: () => any[] = () => tree;
@@ -27,6 +39,8 @@
   export let onReload: () => void = () => {};
   export let onPick: (n: any) => void = () => {};
   export let onToggle: (n: any) => void = () => {};
+  export let onPickFolder: (n: any) => void = () => {};
+  export let onPickMatches: () => void = () => {};
   export let onClear: () => void = () => {};
   export let onUseManual: () => void = () => {};
   export let onKeyword: (v: string) => void = () => {};
@@ -58,6 +72,10 @@
         value={keyword}
         on:input={(e) => onKeyword(e.currentTarget.value)}
       />
+      {#if multi && keyword.trim()}
+        <!-- 命中一批同名文档时逐篇点太累：只按当前结果切勾选，再点一次整批取消 -->
+        <button type="button" class="rwt-pick-all" on:click={onPickMatches}>{t("全选这批结果")}</button>
+      {/if}
     </div>
   {/if}
 
@@ -77,13 +95,21 @@
       {#each filteredRoots() as n (n.hpath)}
         <DocTreeNode
           node={n} depth={0} {expanded} matchSet={matchSet()} {highlightId} {mode} {pickedId}
-          onPick={onPick} onToggle={onToggle}
+          {multi} {pickedIds} {existingSet} {folderStates}
+          onPick={onPick} onToggle={onToggle} onPickFolder={onPickFolder}
         />
       {/each}
     {/if}
   </div>
 
   <div class="rwt-foot">
+    {#if multi}
+      <!-- 勾选进度贴着按钮，避免点完才发现没记数；超限原因同排右侧，不额外占行 -->
+      <div class="rwt-sel">
+        <span class="rwt-sel-count">{t("已勾 {n} 篇", { n: pickedCount })}</span>
+        {#if limitNote}<span class="rwt-sel-warn">{limitNote}</span>{/if}
+      </div>
+    {/if}
     <button type="button" class="rwt-foot-toggle" on:click={() => onToggleManual(!showManual)}>
       {t("找不到文档？直接粘贴文档 ID")}
     </button>
@@ -100,7 +126,11 @@
         <button type="button" class="rwt-manual-btn" on:click={onUseManual}>{t("使用该 ID")}</button>
       </div>
     {/if}
-    <div class="rwt-hint">{t("缩进 = 层级 · 点箭头折叠 · 点文档名打勾选中，再点底部「确定选择」生效")}</div>
+    <div class="rwt-hint">
+      {multi
+        ? t("点文档名勾选 · 点文件夹名整簇勾选 · 点箭头折叠")
+        : t("缩进 = 层级 · 点箭头折叠 · 点文档名打勾选中，再点底部「确定选择」生效")}
+    </div>
   </div>
 </div>
 
@@ -123,6 +153,22 @@
   }
   .rwt-nb { flex: none; max-width: 45%; }
   .rwt-search { flex: 1; min-width: 0; }
+  .rwt-pick-all {
+    flex: none; padding: 0 10px; height: 32px; border-radius: 6px; font-size: 12px; cursor: pointer;
+    border: 0.5px solid var(--b3-theme-primary, #3370ff);
+    background: color-mix(in srgb, var(--b3-theme-primary, #3370ff) 10%, transparent);
+    color: var(--b3-theme-primary, #3370ff); font-family: inherit;
+  }
+  .rwt-pick-all:hover { background: color-mix(in srgb, var(--b3-theme-primary, #3370ff) 20%, transparent); }
+  .rwt-sel {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 6px; font-size: 12px;
+  }
+  .rwt-sel-count { color: var(--b3-theme-on-surface-light, #888); font-variant-numeric: tabular-nums; }
+  .rwt-sel-warn {
+    color: var(--b3-theme-error, #e24b4a);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   .rwt-clear-row {
     display: flex; align-items: center; justify-content: space-between;
     padding: 6px 10px; margin-bottom: 6px; border-radius: 6px;

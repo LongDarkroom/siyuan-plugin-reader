@@ -93,7 +93,11 @@ export function buildSessionMarkdown(session: AiChatSession, meta: SessionExport
       if (ctx.chapterTitle) parts.push(`章节：${ctx.chapterTitle}`);
       if (ctx.page && ctx.totalPages) parts.push(`页码：${ctx.page}/${ctx.totalPages}`);
       if (ctx.chars) parts.push(`引用字数：${ctx.chars}`);
-      if (ctx.knowledgeTitle) parts.push(`知识区：${ctx.knowledgeTitle}`);
+      const knDocs = ctx.knowledgeDocs || (ctx.knowledgeTitle ? 1 : 0);
+      if (knDocs) {
+        const mode = ctx.knowledgeMode === "snippets" ? "检索片段" : ctx.knowledgeMode === "full" ? "整篇" : "";
+        parts.push(`资料：${ctx.knowledgeTitle || `${knDocs} 篇`}${mode ? `（${mode}）` : ""}`);
+      }
       if (parts.length) out.push(`> 上下文：${parts.join(" · ")}`, "");
     }
     if (m.error) out.push(m.errorText ? `> 请求失败：${m.errorText}` : "> 请求失败", "");

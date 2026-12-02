@@ -353,6 +353,7 @@
       getToc={host.getToc}
       getReaderToolHost={host.getReaderToolHost}
       readKnowledge={host.readKnowledge}
+      searchKnowledge={host.searchKnowledge}
       resolveNoteTarget={host.resolveNoteTarget}
       writeNotePlan={host.writeNotePlan}
       applyAnnotations={host.applyAnnotations}

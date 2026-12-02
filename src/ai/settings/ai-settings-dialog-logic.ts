@@ -203,7 +203,7 @@ export function validateDraft(draft: AiSettingsDraft): DraftValidationError[] {
     errors.push({ field: "contextChars", message: "上下文字符需在 2000–40000 之间" });
   }
   if (!intIn(p.knowledgeChars, KNOWLEDGE_MIN_CHARS, KNOWLEDGE_MAX_CHARS)) {
-    errors.push({ field: "knowledgeChars", message: "知识区字符需在 1000–20000 之间" });
+    errors.push({ field: "knowledgeChars", message: "资料预算需在 1000–20000 之间" });
   }
   if (!intIn(p.historyTurns, 0, MAX_HISTORY_TURNS)) {
     errors.push({ field: "historyTurns", message: "历史轮数需在 0–12 之间" });

@@ -225,6 +225,31 @@ export interface ReaderLayoutSettings {
   use24Hour: boolean;
   /** 跟随思源文档边距：用宿主 .protyle-wysiwyg 的水平 padding 作为阅读器左右边距（默认 false，2026-08-29） */
   followSiyuanMargin?: boolean;
+  /**
+   * 左侧功能竖条（2026-12-02）。
+   *
+   * 桌面档把「上下栏」合并成一条左侧常驻竖条（书架 / 目录 / 标记 / 双语胶囊 /
+   * AI / 搜索 / 设置 / ⋯），顶栏只剩书名·章节信息条，底栏整条不渲染。
+   * 手机档与窄视口**不走这条路**（`isCompactToolbar` 门控），仍用原上下栏 ——
+   * 44px 宽的竖条在触屏上命中区不够，且手机底栏的翻页键是刚需。
+   * 方案见 docs/左侧功能竖条-实施方案-2026-12-02.md。
+   */
+  railEnabled?: boolean;
+  /**
+   * 进度发丝线（竖条外侧 +7px 的 2px 细线）。
+   *
+   * 是 `progressText / etaText / remainingText / chapterMarks` 四份数据在桌面档的
+   * **唯一出口**（填充比例 + 章节刻度 + 6px 游标点的 title 三段）。
+   * 关掉只把 opacity 归零，**不回收**给它让出的 9px 空档 —— 否则每次开关，
+   * 抽屉/菜单都会横向跳 9px。
+   */
+  progressHairline?: boolean;
+  /** 竖条收起成 24×68 的把手（桌面档；与 railDock 同一条持久化） */
+  railCollapsed?: boolean;
+  /** 竖条吸附的边（四边吸附，贴上/下自动转横排） */
+  railDock?: "left" | "right" | "top" | "bottom";
+  /** 竖条沿吸附边方向的位置，0-1（0.5 = 居中）。窗口尺寸变化时按比例还原 */
+  railOffset?: number;
   /** 重启思源后自动恢复上次打开的阅读 Tab（默认 true；思源不会自动恢复自定义插件 Tab） */
   restoreTabsOnLaunch?: boolean;
 }
@@ -855,6 +880,14 @@ export const READER_DEFAULT_SETTINGS: ReaderSettings = {
     use24Hour: false,
     followSiyuanMargin: false,
     restoreTabsOnLaunch: true,
+    // 2026-12-02 左侧功能竖条（原型 docs/2026-12-02/side-rail-demo.html）：
+    //   出厂开——这是这一版的主视觉；老档合并默认值后同样打开（用户的旧档
+    //   没有这几个键，`{...DEFAULTS.layout, ...data.layout}` 会补上 true）。
+    railEnabled: true,
+    progressHairline: true,
+    railCollapsed: false,
+    railDock: "left",
+    railOffset: 0.5,
   },
   note: {
     insertPosition: "doc",

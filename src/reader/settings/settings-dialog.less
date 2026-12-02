@@ -1782,3 +1782,47 @@ body.re-w720 {
   /* 2026-11-13：原来用 on-surface-light（浅色约 3.2:1），12px 状态文字不达标 */
   color: var(--rwd-hint, #5f6368);
 }
+
+/* ============================================================================
+ * 2026-12-02 竖条模式：设置面板「贴着按钮弹」
+ * ----------------------------------------------------------------------------
+ * 竖条接管入口后 ⚙ 只是竖条上的一枚按钮，面板却仍居中于全屏 —— 点完看不出
+ * 「面板是从我点的那个按钮长出来的」。这里复用目录/标记/搜索那套落点：
+ *   ReaderView 的 placeRailPopover() 把面板左缘写进 --rail-pop-x/-y（含小啾啾
+ *   的 --rail-tail-x/-y），本文件只负责「别再用 flex 居中」。
+ *
+ * 两个必须记住的约束：
+ *  ① **遮罩要让开指针**。`.rwd-backdrop` 的 z-index 是 40，而竖条只有
+ *     --rz-toolbar(5)：遮罩一拦，用户在面板开着时点「目录」得点两下
+ *     （第一下只是关掉设置）。锚定态因此 pointer-events:none，面板自己 auto。
+ *     关闭途径 = ✕ / Esc / 点竖条别的按钮（互斥体系）/ 宿主兜的空白点击。
+ *  ② **宽度不能写成 100% - x**：x 在右吸附档是由面板宽反推出来的，
+ *     两者互相依赖会形成「宽度←落点←宽度」的循环。所以按两侧各留
+ *     44(竖条) + 10(间距) + 8(边距) = 62 的定量扣，和 x 解耦。
+ * ========================================================================= */
+.reader-view.rail-on .rwd-backdrop.rail-anchored {
+  pointer-events: none;   /* 不拦竖条与正文（理由见 ①） */
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  animation: none;
+}
+
+.reader-view.rail-on .rwd-backdrop.rail-anchored .rwd-panel {
+  position: absolute;
+  top: var(--rail-pop-y, 54px);
+  left: var(--rail-pop-x, 8px);
+  width: min(780px, calc(100% - 124px));
+  /* 上/下吸附档纵向空间不够时由 --rail-pop-max 收窄，正文交给 .rwd-body 滚 */
+  height: min(600px, var(--rail-pop-max, 9999px), 84dvh);
+  max-height: min(600px, var(--rail-pop-max, 9999px), 84dvh);
+  pointer-events: auto;
+  animation: rwd-rail-pop-in 160ms ease-out;
+  transform-origin: left center;
+}
+
+/* 从竖条那侧「长出来」：方向复用 ReaderView 按 data-rail-dock 设的 --rail-pop-from */
+@keyframes rwd-rail-pop-in {
+  from { opacity: 0; transform: var(--rail-pop-from, translateX(-6px)) scale(0.97); }
+  to   { opacity: 1; transform: none; }
+}
