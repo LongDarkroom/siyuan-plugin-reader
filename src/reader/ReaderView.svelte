@@ -1485,10 +1485,6 @@ import { getLogger } from "../core/logger.ts";
     }
     const host = readerViewEl.getBoundingClientRect();
     const rb = railEl.getBoundingClientRect();
-    const bb = btn.getBoundingClientRect();
-    // 竖条已收起时按钮是 display:none（rect 全 0）——退回用把手本身当锚点，
-    // 否则这里会判成「没法落位」，面板被 [data-rail-pop="pending"] 的 CSS 藏起来。
-    const anchor = bb.width > 0 ? bb : rb;
     const w = el.offsetWidth || 300;
     const h = el.offsetHeight || 320;
     let nx = railPopX;
@@ -1496,17 +1492,23 @@ import { getLogger } from "../core/logger.ts";
     let nt = railPopTail;
     let nm = 0;
 
+    /* 2026-12-03：落点从「跟按钮走」改成「跟整条竖条的中心走」。
+     * 旧版锚在触发按钮上 —— 底栏「目录」靠左，面板就贴在左边，尾巴再折回来指按钮，
+     * 视觉上既不对称、面板又偏出屏幕一侧。现在沿**竖条被拉长的那根轴**取中心：
+     *   - 横排竖条（上/下档）→ 水平居中于竖条中心；
+     *   - 竖排竖条（左/右档）→ 垂直居中于竖条中心。
+     * 面板居中后 nt（尾巴偏移）自然落在面板正中，被 clamp 夹住时尾巴仍指向竖条中心。 */
     if (railDock === "left" || railDock === "right") {
-      // 竖排竖条：面板在竖条外侧，纵向让「按钮中心」落在面板顶下 26px 处
+      // 竖排竖条：面板在竖条外侧，纵向以竖条中心为轴
       nx = railDock === "left"
         ? rb.right - host.left + RAIL_POP_GAP
         : rb.left - host.left - w - RAIL_POP_GAP;
-      const cy = anchor.top - host.top + anchor.height / 2;
-      ny = clamp(cy - 26, RAIL_POP_EDGE, Math.max(RAIL_POP_EDGE, host.height - h - RAIL_POP_EDGE));
+      const cy = rb.top - host.top + rb.height / 2;
+      ny = clamp(cy - h / 2, RAIL_POP_EDGE, Math.max(RAIL_POP_EDGE, host.height - h - RAIL_POP_EDGE));
       nt = clamp(cy - ny, 20, Math.max(20, h - 20));
     } else {
-      // 横排竖条：面板在竖条上方/下方，横向以按钮中心对齐并夹在可视区内
-      const cx = anchor.left - host.left + anchor.width / 2;
+      // 横排竖条：面板在竖条上方/下方，横向以竖条中心为轴
+      const cx = rb.left - host.left + rb.width / 2;
       ny = railDock === "top"
         ? rb.bottom - host.top + RAIL_POP_GAP
         : rb.top - host.top - h - RAIL_POP_GAP;
@@ -5618,6 +5620,93 @@ import { getLogger } from "../core/logger.ts";
     // inkStrokes 订阅会自动调 refreshAnnotsList，无需手动
   }
 
+  /* ================= 2026-12-03 标注卡片化：时间 / 章节 / 复制 ================= */
+
+  /** 卡片左上角时间：同年写 `8/25 20:14`，跨年才带年份，省两格宽度 */
+  function annotWhen(it: any): string {
+    const raw = it?.createdAt;
+    const d = raw ? new Date(raw) : null;
+    if (!d || Number.isNaN(d.getTime())) return "";
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const md = `${d.getMonth() + 1}/${d.getDate()}`;
+    return d.getFullYear() === new Date().getFullYear()
+      ? `${md} ${hh}:${mm}`
+      : `${d.getFullYear()}/${md} ${hh}:${mm}`;
+  }
+
+  /**
+   * 标注所属章节。
+   *
+   * 标注记录里**没有** chapter 字段（历史数据更没有），三路兜底：
+   *   ① 新写入的 `it.chapter`（见 upsert 调用点的 chapter 字段）；
+   *   ② 从 CFI 反推 section 序号 —— foliate 的 EPUB CFI 固定形如
+   *      `epubcfi(/6/<2(n+1)>!…)`，`/6` 是 package→spine 的步长，
+   *      第 n 个 section 子项恒为偶数 `2(n+1)` ⇒ 序号 = N/2 - 1；
+   *   ③ PDF / 墨迹只有页码，退成「第 N 页」。
+   * 三路都拿不到时返回空串，卡片**不渲染章节行**（宁缺勿造）。
+   */
+  function annotChapter(it: any): string {
+    const own = String(it?.chapter ?? "").trim();
+    if (own) return own;
+    const bare = String(it?.cfi ?? "").replace(/^epubcfi\(/i, "").replace(/\)+$/, "");
+    const m = /^\/6\/(\d+)/.exec(bare);
+    if (m) {
+      const idx = Math.round(Number(m[1]) / 2) - 1;
+      if (idx >= 0) {
+        const title = resolveChapterTitle(idx);
+        if (title) return title;
+      }
+    }
+    if (typeof it?.page === "number") return t("第 {n} 页", { n: it.page + 1 });
+    return "";
+  }
+
+  /** 复制单条：引用原文 + 笔记（纯文本，粘到哪都能读） */
+  async function copyAnnotText(it: any) {
+    const quote = String(it?.selectedText || it?.sentence || "").trim();
+    if (!quote) {
+      toast(t("这条没有文本可复制"));
+      return;
+    }
+    const note = String(it?.note || "").replace(/<[^>]+>/g, "").trim();
+    try {
+      await navigator.clipboard.writeText(note ? `${quote}\n\n${note}` : quote);
+      toast(t("已复制"));
+    } catch (__swallowErr) {
+      logSwallow(__swallowErr, "ReaderView.svelte · copyAnnotText", "warn");
+      toast(t("复制失败，请检查剪贴板权限"));
+    }
+  }
+
+  /* 卡片内联「笔记」编辑（2026-12-03）：不改动原有批注写入链路，
+     只在列表里就地改 note 字段，走 annStore.upsert 的「按 id 更新」分支。 */
+  let annotNoteEditId = "";
+  let annotNoteDraft = "";
+
+  function startAnnotNote(it: any) {
+    annotNoteEditId = String(it?.id ?? "");
+    annotNoteDraft = String(it?.note ?? "");
+  }
+  function cancelAnnotNote() {
+    annotNoteEditId = "";
+    annotNoteDraft = "";
+  }
+  async function saveAnnotNote(it: any) {
+    if (!annStore) { try { annStore = getAnnotationStore(); } catch { annStore = null; } }
+    if (!annStore || !it?.id) return;
+    const note = annotNoteDraft.trim();
+    try {
+      await annStore.upsert({ id: it.id, note, blockId: it.blockId, docId: it.docId });
+      cancelAnnotNote();
+      refreshAnnotsList();
+      toast(note ? t("笔记已保存") : t("笔记已清空"));
+    } catch (__swallowErr) {
+      logSwallow(__swallowErr, "ReaderView.svelte · saveAnnotNote", "warn");
+      toast(t("笔记保存失败"));
+    }
+  }
+
   /**
    * 把摘录 Markdown 写入指定的思源文档末尾（2026-10-08 新增）。
    *
@@ -5721,13 +5810,17 @@ import { getLogger } from "../core/logger.ts";
    * 下载文件场景勉强可接受；我们是**往用户的思源文档里追加**，
    * 错误文本要用户手删，非常糟糕。
    */
-  function exportAnnots() {
-    if (!annotsList.length) {
+  /** 导出摘录。传 `list` 则只导这几条（卡片上的「导出这条」走这里），
+   *  ⚠️ 模板里的 `on:click={exportAnnots}` 会把**事件对象**当第一参数传进来，
+   *     所以调用点必须包成 `() => exportAnnots()`，否则会被当成「只导事件」。 */
+  function exportAnnots(list?: any[]) {
+    const src = Array.isArray(list) ? list : annotsList;
+    if (!src.length) {
       toast(t("本书还没有摘录"));
       return;
     }
     // 2026-09-04 P0-3：跳过墨迹（无文本，导出无意义）—— 只导文本摘录
-    const textOnly = annotsList.filter((it: any) => it.kind !== "ink");
+    const textOnly = src.filter((it: any) => it.kind !== "ink");
     if (!textOnly.length) {
       toast(t("没有可导出的文本摘录（墨迹不导出）"));
       return;
@@ -16476,15 +16569,56 @@ import { getLogger } from "../core/logger.ts";
             <span class="reader-marks-panel-title">{t("标注与摘录")}</span>
             {#if annotsList.length}
               <span class="reader-toc-count">{t("{n} 条", { n: annotsList.length })}</span>
-              <button class="reader-mini-btn" title={t("导出文本摘录为 Markdown（按设置的导出方式写入剪贴板或指定文档；墨迹不导出）")} on:click={exportAnnots}>{t("导出")}</button>
+              <button class="reader-mini-btn" title={t("导出文本摘录为 Markdown（按设置的导出方式写入剪贴板或指定文档；墨迹不导出）")} on:click={() => exportAnnots()}>{t("导出")}</button>
             {/if}
           </div>
           <div class="reader-annots-list">
             {#each annotsList as it (it.id)}
-              <div class="reader-annot-item" class:reader-annot-item-ink={it.kind === "ink"}>
-                <span class="reader-annot-dot" style="background:{it.color || '#62a2ff'}"></span>
-                <span class="reader-annot-kind" title={annotKindLabel(it)}>{annotGlyph(it)}</span>
-                <!-- 整行可点 = 跳转。用 role=button 的 div 而不是 <button>：
+              {@const noteText = it.kind === "ink" ? "" : String(it.note || "").trim()}
+              {@const chapName = annotChapter(it)}
+              <!-- 2026-12-03：条目改卡片（对标思阅）。旧的「一行文字 + 小色点 + ✕」
+                   在窄列里挤成一团：日期、类型、正文全靠一眼扫不出发出时间。
+                   三段式：时间 + 操作 / 章节（标注色竖条）/ 引用正文。
+                   笔记按钮 2026-12-03 从底部并进顶部操作组：四行压到三行，单卡省 ~45px。 -->
+              <article class="reader-annot-card" style="--annot-color:{it.color || '#62a2ff'}">
+                <div class="reader-annot-card-top">
+                  <span class="reader-annot-kind" title={annotKindLabel(it)}>{annotGlyph(it)}</span>
+                  <span class="reader-annot-when">{annotWhen(it)}</span>
+                  <div class="reader-annot-acts">
+                    {#if it.kind !== "ink" && annotNoteEditId !== it.id}
+                      <button
+                        class="reader-annot-note-btn"
+                        class:on={!!noteText}
+                        title={noteText ? t("编辑这条笔记") : t("给这条标注加笔记")}
+                        on:click={() => startAnnotNote(it)}
+                      >
+                        <svg class="reader-annot-icon" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.pencil}</svg>
+                        {noteText ? t("笔记") : t("加笔记")}
+                      </button>
+                    {/if}
+                    <button class="reader-annot-ico" title={t("复制这条")} on:click={() => void copyAnnotText(it)}>
+                      <svg class="reader-annot-icon" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.copy}</svg>
+                    </button>
+                    {#if it.kind !== "ink"}
+                      <button class="reader-annot-ico" title={t("导出这条")} on:click={() => exportAnnots([it])}>
+                        <svg class="reader-annot-icon" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.exportDown}</svg>
+                      </button>
+                    {/if}
+                    <button
+                      class="reader-annot-ico reader-annot-ico-del"
+                      title={it.kind === "ink" ? t("删除这条墨迹") : t("删除这条摘录")}
+                      on:click={() => it.kind === "ink" ? removeInkStroke(it) : removeAnnot(it)}
+                    >
+                      <svg class="reader-annot-icon" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.trash}</svg>
+                    </button>
+                  </div>
+                </div>
+
+                {#if chapName}
+                  <div class="reader-annot-chap" title={chapName}>{chapName}</div>
+                {/if}
+
+                <!-- 整块可点 = 跳转。用 role=button 的 div 而不是 <button>：
                      批注正文现在渲染 Lute 富文本（<p>/<ul>/<table>），
                      块级元素塞进 button 是非法嵌套，浏览器表现也不稳定。 -->
                 <div
@@ -16512,12 +16646,22 @@ import { getLogger } from "../core/logger.ts";
                     <div class="reader-annot-note b3-typography">{@html renderAnnotationHTML(it.note)}</div>
                   {/if}
                 </div>
-                <button
-                  class="reader-mini-btn"
-                  title={it.kind === "ink" ? t("删除这条墨迹") : t("删除这条摘录")}
-                  on:click={() => it.kind === "ink" ? removeInkStroke(it) : removeAnnot(it)}
-                >✕</button>
-              </div>
+
+                {#if annotNoteEditId === it.id}
+                  <div class="reader-annot-editor">
+                    <textarea
+                      class="reader-annot-editor-input"
+                      rows="3"
+                      placeholder={t("写点笔记…（支持 Markdown）")}
+                      bind:value={annotNoteDraft}
+                    ></textarea>
+                    <div class="reader-annot-editor-acts">
+                      <button class="reader-annot-mini" on:click={cancelAnnotNote}>{t("取消")}</button>
+                      <button class="reader-annot-mini reader-annot-mini-primary" on:click={() => void saveAnnotNote(it)}>{t("保存")}</button>
+                    </div>
+                  </div>
+                {/if}
+              </article>
             {:else}
               <div class="reader-toc-empty">{t("本书还没有标注，划选文本后点「标注」或「批注」")}</div>
             {/each}
@@ -19440,6 +19584,18 @@ import { getLogger } from "../core/logger.ts";
     transform-origin: top left;
     animation: reader-drawer-in 180ms ease-out;
   }
+  /* 2026-12-03：目录改「宽扁」——280 宽的窄条里长章节名一律省略号（
+     「第五章 强健体魄，健康心灵：为何全民医保能给你自由」这种只能看到前半截）。
+     宽度放到 470、高度反收到 48vh：形状从窄高条掰成宽扁卡，
+     可视行数不降（行高 38px 不变），遮挡正文的面积反而更小。 */
+  .reader-toc {
+    width: 470px;
+    min-width: 0;
+    /* 窄容器（停靠栏/分屏）里不让 470 撑破 —— 百分比按 .reader-view 解析 */
+    max-width: min(470px, calc(100% - 16px));
+    max-height: 48vh;
+    max-height: 48dvh;
+  }
   /* 2026-10-24 移动端适配 Phase 2.1：紧凑顶栏 ⋯ 溢出菜单（isCompactToolbar 时右组收敛）。
      锚定顶栏右组（与各抽屉同用 --reword-chrome-top；right:8px 对齐 ⋯ 按钮列）。
      触屏命中区 ≥44px（同 (pointer:coarse) 基线，菜单项无条件放大——菜单本就是手机入口）。 */
@@ -19522,6 +19678,10 @@ import { getLogger } from "../core/logger.ts";
     right: 0;
     width: auto;
     min-width: 0;
+    /* 桌面的 .reader-toc / .reader-marks 带了 max-width: min(470px, calc(100% - 16px))，
+       那 16px 是给「居中浮层离边」留的余量；贴底 sheet 是 left/right 双锚，
+       再夹一下反而右边缘缩进 16px、露出正文。这里整段放开。 */
+    max-width: none;
     /* 2026-11-19 P1-17：vh → dvh。移动端地址栏收起/展开时 `vh` 是「最大视口」，
        键盘或地址栏一出现就比可视区高 ⇒ sheet 底边被推出屏外。
        先写 vh 兜不支持 dvh 的老 WebView，再写 dvh 覆盖（后者不认识时整行被忽略）。 */
@@ -19570,9 +19730,11 @@ import { getLogger } from "../core/logger.ts";
   .reader-view.re-tablet .reader-annots,
   .reader-view.re-tablet .reader-marks,
   .reader-view.re-tablet .reader-search {
-    width: 340px;
-    max-height: 76vh;
-    max-height: 76dvh;
+    /* 2026-12-03：随桌面一起放宽（标注卡片三行后不再需要窄列），
+       平板 768+ 宽给 440 仍留得住正文；高度同步收到 60vh。 */
+    width: 440px;
+    max-height: 60vh;
+    max-height: 60dvh;
   }
   .reader-view.re-tablet .reader-tts-bar {
     overflow-x: auto;
@@ -20137,11 +20299,11 @@ import { getLogger } from "../core/logger.ts";
   /* 2026-11-20：我的标记改为三页签（书签 / 标注 / 生词），抽屉本体只负责框架，
      内容区独立滚动；宽度向生词 demo 靠拢，移动端/停靠/平板规则仍按更高特异性覆盖。 */
   .reader-marks {
-    width: 356px;
+    width: 460px;
     min-width: 300px;
-    max-width: 380px;
-    max-height: 76vh;
-    max-height: 76dvh;
+    max-width: min(460px, calc(100% - 16px));
+    max-height: 62vh;
+    max-height: 62dvh;
     padding: 0;
     overflow: visible; /* 保留顶部角标；内容滚动交给 .reader-marks-section */
   }
@@ -20247,7 +20409,7 @@ import { getLogger } from "../core/logger.ts";
   .reader-marks .reader-bm-list,
   .reader-marks .reader-annots-list {
     margin-top: 0;
-    gap: 3px;
+    gap: 7px;
   }
   .reader-marks .reader-bm-add {
     width: 100%;
@@ -20258,17 +20420,14 @@ import { getLogger } from "../core/logger.ts";
     background: transparent;
     font-size: 12px;
   }
-  .reader-marks .reader-bm-item,
-  .reader-marks .reader-annot-item {
+  .reader-marks .reader-bm-item {
     padding: 7px 7px;
     border: 1px solid transparent;
     border-radius: 8px;
     transition: background 0.15s ease, border-color 0.15s ease;
   }
   .reader-marks .reader-bm-item:hover,
-  .reader-marks .reader-bm-item:focus-within,
-  .reader-marks .reader-annot-item:hover,
-  .reader-marks .reader-annot-item:focus-within {
+  .reader-marks .reader-bm-item:focus-within {
     background: var(--b3-list-hover, rgba(0, 0, 0, 0.05));
     border-color: var(--b3-border-color, rgba(0, 0, 0, 0.08));
   }
@@ -20287,15 +20446,16 @@ import { getLogger } from "../core/logger.ts";
     font-size: 11.5px;
     line-height: 1.45;
   }
-  .reader-marks .reader-annot-text {
-    font-size: 12.5px;
-  }
   .reader-bm-list,
   .reader-annots-list {
     display: flex;
     flex-direction: column;
     gap: 4px;
     margin-top: 6px;
+  }
+  /* 标注卡片之间要留出「两张卡」的距离感，否则卡片描边会连成一片 */
+  .reader-annots-list {
+    gap: 8px;
   }
   .reader-bm-add {
     background: none;
@@ -20310,20 +20470,17 @@ import { getLogger } from "../core/logger.ts";
   .reader-bm-add:hover {
     background: var(--b3-theme-primary-light, rgba(55, 138, 221, 0.1));
   }
-  .reader-bm-item,
-  .reader-annot-item {
+  .reader-bm-item {
     display: flex;
     align-items: flex-start;
     gap: 6px;
     border-radius: var(--reword-radius-sm, 6px);
     padding: 2px 4px;
   }
-  .reader-bm-item:hover,
-  .reader-annot-item:hover {
+  .reader-bm-item:hover {
     background: var(--b3-theme-background-light, rgba(0, 0, 0, 0.05));
   }
-  .reader-bm-main,
-  .reader-annot-main {
+  .reader-bm-main {
     flex: 1;
     min-width: 0;
     display: flex;
@@ -20334,7 +20491,7 @@ import { getLogger } from "../core/logger.ts";
     cursor: pointer;
     text-align: left;
     padding: 6px 4px;
-    font: inherit; /* .reader-annot-main 已从 <button> 改为 role=button 的 div */
+    font: inherit;
     color: var(--b3-theme-on-background, #333);
   }
   .reader-annot-main:focus-visible {
@@ -20355,30 +20512,222 @@ import { getLogger } from "../core/logger.ts";
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .reader-annot-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    margin-top: 10px;
-    flex-shrink: 0;
+  /* ============ 2026-12-03 标注卡片 ============
+   * 旧的「一行文字 + 小色点 + ✕」在窄列里挤成一团：发出时间、类型、
+   * 章节、正文全靠一眼扫不出来。改成三段式卡片（对标思阅）：
+   *   ① 顶部：类型标识 + 时间，右侧 笔记/复制/导出/删除；
+   *   ② 章节行：标注色竖条 + 章名；
+   *   ③ 引用正文：primary 色、两行截断，整块可点 = 跳转。
+   * 笔记按钮原先单占第四行，2026-12-03 并入 ①：四行 → 三行，单卡省 ~45px。 */
+  .reader-annot-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 8px 11px 9px;
+    border: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.1));
+    border-radius: 11px;
+    /* 面板底色与正文色混 3%：深色下比面板亮一档、浅色下比面板暗一档，
+       卡片才「浮」得出来；直接写 var(--b3-theme-background) 会和面板同色，
+       只剩一圈描边，看着像表格线。 */
+    background: color-mix(in srgb, var(--b3-theme-on-background, #1f2329) 3.5%, var(--b3-theme-background, #fff));
+    transition: border-color 0.15s ease;
+  }
+  .reader-annot-card:hover {
+    border-color: color-mix(in srgb, var(--b3-theme-on-background, #1f2329) 24%, transparent);
+  }
+  .reader-annot-card-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
   /* 2026-09-09 B：条目类型标识（▮ 高亮 / ━ 直线 / ﹏ 波浪 / 💬 批注 / ▭ 矩形 / ✎ 墨迹） */
   .reader-annot-kind {
     font-size: 11px;
     line-height: 1;
-    margin-top: 8px;
-    opacity: 0.75;
-    flex-shrink: 0;
-    min-width: 12px;
-    text-align: center;
+    opacity: 0.7;
+    flex: 0 0 auto;
+  }
+  .reader-annot-when {
+    font-size: 11.5px;
+    color: var(--b3-theme-on-surface-light, #888);
+    font-variant-numeric: tabular-nums;
+  }
+  .reader-annot-acts {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    opacity: 0.7;
+  }
+  .reader-annot-card:hover .reader-annot-acts,
+  .reader-annot-card:focus-within .reader-annot-acts {
+    opacity: 1;
+  }
+  .reader-annot-ico {
+    width: 23px;
+    height: 23px;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: none;
+    color: var(--b3-theme-on-surface-light, #888);
+    cursor: pointer;
+    display: grid;
+    place-items: center;
+  }
+  .reader-annot-ico:hover {
+    background: var(--b3-list-hover, rgba(0, 0, 0, 0.06));
+    color: var(--b3-theme-on-background, #333);
+  }
+  .reader-annot-ico-del:hover {
+    color: var(--b3-theme-error, #d23f31);
+  }
+  /* 卡片内的线性图标（icons.ts 的 copy/exportDown/trash/pencil 都是裸 path，
+     描边参数统一在这里给，避免每个图标各写一套） */
+  .reader-annot-icon {
+    display: block;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .reader-annot-ico .reader-annot-icon {
+    width: 14px;
+    height: 14px;
+  }
+  /* 章节行：左侧竖条用**这条标注自己的颜色**（用户划选时选的色），
+     比固定黄条多一层信息，骨架仍是思阅那种「色条 + 章名」。
+     ⚠️ 必须是 block + 绝对定位的伪元素，不能写成 flex：
+        flex 容器里的裸文本会变成匿名 flex item，`text-overflow: ellipsis` 直接失效
+        —— 长章节名会把卡片撑宽或者被硬裁掉半截字。 */
+  .reader-annot-chap {
+    position: relative;
+    padding-left: 10px;
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--b3-theme-primary, #378add);
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .reader-annot-chap::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 50%;
+    width: 3px;
+    height: 12px;
+    margin-top: -6px;
+    border-radius: 2px;
+    background: var(--annot-color, #f2d024);
+  }
+  .reader-annot-main {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    cursor: pointer;
+    border-radius: 6px;
+    text-align: left;
+    color: var(--b3-theme-on-background, #333);
+  }
+  .reader-annot-main:focus-visible {
+    outline: 2px solid var(--b3-theme-primary, #378add);
+    outline-offset: 2px;
   }
   .reader-annot-text {
     font-size: 13px;
-    line-height: 1.5;
+    line-height: 1.55;
+    color: var(--b3-theme-primary, #378add);
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+    word-break: break-word;
+  }
+  /* 笔记按钮现在排在顶部操作组的最左边（时间之后），与三个图标之间留 9px */
+  .reader-annot-note-btn {
+    margin-right: 9px;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 23px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: 1px dashed color-mix(in srgb, var(--b3-theme-on-background, #1f2329) 26%, transparent);
+    background: none;
+    color: var(--b3-theme-on-surface-light, #888);
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .reader-annot-note-btn:hover {
+    background: var(--b3-list-hover, rgba(0, 0, 0, 0.05));
+  }
+  .reader-annot-note-btn.on {
+    border-style: solid;
+    border-color: color-mix(in srgb, var(--b3-theme-primary, #378add) 42%, transparent);
+    color: var(--b3-theme-primary, #378add);
+    /* 不用 --b3-theme-primary-light：它是实心强调色（daylight α=.54），
+       铺在这个小按钮上会糊成一块；这里按 9% 混出浅底，任何主题都稳。 */
+    background: color-mix(in srgb, var(--b3-theme-primary, #378add) 9%, transparent);
+  }
+  .reader-annot-note-btn .reader-annot-icon {
+    width: 11px;
+    height: 11px;
+  }
+  .reader-annot-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .reader-annot-editor-input {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    min-height: 54px;
+    padding: 7px 8px;
+    border-radius: 8px;
+    border: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.15));
+    background: var(--b3-theme-background-light, rgba(0, 0, 0, 0.03));
+    color: var(--b3-theme-on-background, #333);
+    font: inherit;
+    font-size: 12.5px;
+    line-height: 1.6;
+  }
+  .reader-annot-editor-input:focus {
+    outline: none;
+    border-color: var(--b3-theme-primary, #378add);
+  }
+  .reader-annot-editor-acts {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .reader-annot-mini {
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 7px;
+    border: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.15));
+    background: none;
+    color: var(--b3-theme-on-surface, #666);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .reader-annot-mini:hover {
+    background: var(--b3-list-hover, rgba(0, 0, 0, 0.05));
+  }
+  .reader-annot-mini-primary {
+    border-color: transparent;
+    background: var(--b3-theme-primary, #378add);
+    color: #fff;
+  }
+  .reader-annot-mini-primary:hover {
+    background: var(--b3-theme-primary, #378add);
+    filter: brightness(1.06);
   }
   /* 批注正文：现在渲染的是 Lute 富文本（可能含 <p>/<ul>/<mark>），
      所以用 max-height 截断而不是 -webkit-line-clamp（后者对块级子元素无效）。 */

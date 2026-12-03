@@ -497,16 +497,30 @@
   }
 
   /* ================= 菜单 ================= */
-  function menuPos(trigger: HTMLElement) {
+  type MenuPos = { x: number; y?: number; bottom?: number };
+
+  function menuPos(trigger: HTMLElement): MenuPos {
     const r = trigger.getBoundingClientRect();
     const MW = 196;
-    const MH = 190;
+    const MH = 190; // 只用于「横向档」的溢出夹取；底档已改成贴边对齐，不再猜高度
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    const x = Math.min(Math.max(8, r.left), vw - MW - 8);
     if (dock === "left") return { x: Math.min(r.right + 10, vw - MW - 8), y: Math.min(r.top - 6, vh - MH - 8) };
     if (dock === "right") return { x: Math.max(8, r.left - MW - 10), y: Math.min(r.top - 6, vh - MH - 8) };
-    if (dock === "top") return { x: Math.min(Math.max(8, r.left), vw - MW - 8), y: r.bottom + 10 };
-    return { x: Math.min(Math.max(8, r.left), vw - MW - 8), y: Math.max(8, r.top - MH - 10) };
+    if (dock === "top") return { x, y: r.bottom + 10 };
+    // 底档：菜单**底边**贴按钮顶 10px。
+    // 原来按 MH=190 反推 top，但三项菜单实测只有 ~120 ⇒ 悬空 70~80px（用户 2026-12-03 截图）。
+    // 用 bottom 定位就不必知道菜单高度，两项/三项菜单都一样贴。
+    const gap = vh - r.top + 10;
+    return { x, bottom: Math.min(Math.max(8, gap), Math.max(8, vh - MH - 8)) };
+  }
+
+  /** 坐标对象 → style 片段（底档写 bottom，其余写 top） */
+  function menuCss(p: MenuPos): string {
+    return p.bottom != null
+      ? `left:${Math.round(p.x)}px;bottom:${Math.round(p.bottom)}px`
+      : `left:${Math.round(p.x)}px;top:${Math.round(p.y ?? 0)}px`;
   }
 
   function openMenu(kind: "more" | "bi", e: MouseEvent) {
@@ -515,8 +529,7 @@
       closeMenus();
       return;
     }
-    const p = menuPos(e.currentTarget as HTMLElement);
-    const css = `left:${Math.round(p.x)}px;top:${Math.round(p.y)}px`;
+    const css = menuCss(menuPos(e.currentTarget as HTMLElement));
     if (kind === "more") {
       menuOpen = "more";
       menuStyle = css;
@@ -537,8 +550,7 @@
     const tr = trigger.getBoundingClientRect();
     // 收起态下触发器是 display:none（rect 全 0），按 0 定位会把菜单甩到左上角
     if (!tr.width && !tr.height) return;
-    const p = menuPos(trigger);
-    const css = `left:${Math.round(p.x)}px;top:${Math.round(p.y)}px`;
+    const css = menuCss(menuPos(trigger));
     if (menuOpen === "more") menuStyle = css;
     else biMenuStyle = css;
   }
