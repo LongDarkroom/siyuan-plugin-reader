@@ -1,5 +1,61 @@
 # 更新日志
 
+## v0.14.1 (2026-12-03)
+
+只修一件事：**阅读进度「有时候记得住、有时候又要从头看」**。
+
+根因不是一个 bug，而是**四条路径同时把存储里的位置写坏 / 读坏**。逐条都对得上症状：
+
+### 1. 开书期间把「还没分页的 0%」写进了存储（主路径）
+
+`openView` → `view.init` 之间要等书籍解析、字体加载回流、双栏 stabilize、章节预加载，
+foliate 会连发**多条** relocate。这些事件里的 `fraction` 是**真实的 0**（页码还没算出来，
+`page=0 ⇒ localColumn/textPages = 0`），不是「字段缺失」。旧代码只有 `skipNextRelocateSave`
+吞掉**第一条**，第二条起就把 0% 落盘 ⇒ 下次开书回到全书开头。
+
+- 新增 `progressRestoreInFlight` 闸门：置位于 `openView` 之前，`view.init` 落位完成后解除。
+  期间的 relocate **只更新屏幕上的百分比，一律不落盘**；落位完成后按实际落点回写一次。
+- 旧闸门 `skipNextRelocateSave` 保留（它管的是「首个 relocate 只代表解析完成」另一件事）。
+
+### 2. `fraction` 缺失被当成 0
+
+foliate 在「已渲染但无页面」阶段派发的 relocate **不带 `fraction` 字段**。旧代码写的是
+`typeof d?.fraction === "number" ? d.fraction : 0`，把「不知道」当成了「0%」。
+
+- 改为只在真拿到数字时才写入，缺失时沿用上一次的 UI 值（不闪 0%）。
+- `savePayload` 改成**按字段拼装**：`saveProgress` 是合并式写入，少写一个字段 = 保留旧值；
+  写 0 / 写 undefined 都会污染存储。空 payload 直接不进防抖队列。
+
+### 3. 从来没读过存档里的 `cfi`
+
+`section.size` 是 ZIP 解压字节数，所以 `fraction` 是**按字节加权**的近似位置，而 cfi 是元素级
+精确位置。存储里确实存在「有 cfi、没有 fraction」的记录（旧版本某些路径只写进了 cfi）——
+这类书每次打开都从第一页开始读，因为旧逻辑只有 `else if (saved?.fraction)`，falsy 判断
+还把「恰好在书开头附近的合法 0」也当成了没有进度。
+
+- 恢复顺序改为：PDF 页码 → **EPUB cfi** → fraction → 文字开头。
+- 用 cfi 之前先 `resolveNavigation` **探活**（index 必须在 `sections` 长度内），解析不了
+  （书换过版本 / cfi 损坏）就直接退回 fraction，绝不硬 init 一个无效目标。
+
+### 4. 落点回写可能把好数据改成 0%
+
+init 之后回写实际落点，本来是为了覆盖恢复期的脏位置；但 cfi 可能**语法合法而元素已不存在**，
+foliate 的 `goTo` 失败只 `console.error` 不抛，init 照样返回 —— 无条件回写就把好数据抹了。
+
+- 加两道闸：落点与存档偏差 **> 0.08** 视为不可信，**不回写**；cfi 不可信时用 `goTo({fraction})`
+  再试一次（不再第二次 init，代价太大）。
+
+### 顺手修掉的两个小坑
+
+- 崩溃安全日志里的 `typeof j.zoom === "number"` **恒假**（`zoom` 是 `{kind:'fit-width'}` 对象），
+  崩溃恢复永远拿不到缩放状态。改为对象判断。
+- 切后台 / 锁屏时除了同步写 journal，**补一次异步 flush**，把「备份落后于真实位置」的窗口缩到 0。
+
+### 质量
+
+- 全量 **141/141** 测试通过，`tsc --noEmit` 干净，`npm run build` 通过。
+- 同步源契约 `test/smoke-memory.test.mjs`：新增「三段闸门」与「fraction 不得兜底成 0」断言。
+
 ## v0.14.0 (2026-12-03)
 
 两块内容：**「我的标记」改卡片式**（对齐思阅那种信息密度），以及**目录 / 标记面板重新定形**（更宽更扁、以竖条中心对齐）。

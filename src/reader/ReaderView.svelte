@@ -2070,6 +2070,21 @@ import { getLogger } from "../core/logger.ts";
    */
   let skipNextRelocateSave = false;
   /**
+   * 2026-12-03：**开书恢复期闸门**（比 skipNextRelocateSave 更强）。
+   *
+   * 只吞「第一次 relocate」是不够的：`DocumentLoader.openView` 到 `view.init`
+   * 之间，paginator 会连发多条 relocate（字体加载回流、双栏 stabilize、
+   * 章节预加载完成），而且这些事件里的 fraction 是**真实的 0**
+   * （`#renderedPages` 还没算出来，page=0 ⇒ localColumn/textPages = 0），
+   * 不是「没有字段」。第二条起就会把 0% 写进存储 ⇒ 用户合上书再打开，
+   * 位置回到全书开头。这正是「进度时好时坏」的主路径。
+   *
+   * 置位区间：openBook 里 openView 之前 → view.init 落位完成。
+   * 期间的 relocate 只更新屏幕（progress/progressText），**一律不落盘**；
+   * 落位完成后由 openBook 里的「按实际落点回写」补一次正确值。
+   */
+  let progressRestoreInFlight = false;
+  /**
    * 崩溃安全日志（P3）：saveData 是异步的，整页重载时可能没写完。
    * 每次 relocate 只在内存里记最新位置（零 I/O），页面隐藏/关闭时同步写
    * localStorage；下次开书若它比已落盘的 lastReadAt 更新，就用它恢复。
@@ -2137,10 +2152,12 @@ import { getLogger } from "../core/logger.ts";
       const lastSaved = store.get(id)?.lastReadAt ?? 0;
       if (j.ts <= lastSaved) return stored;
       const merged = { ...(stored || {}) };
-      if (typeof j.fraction === "number") merged.fraction = j.fraction;
+      if (typeof j.fraction === "number" && Number.isFinite(j.fraction)) merged.fraction = j.fraction;
       if (typeof j.cfi === "string" && j.cfi) merged.cfi = j.cfi;
       if (typeof j.page === "number") merged.page = j.page;
-      if (typeof j.zoom === "number") merged.zoom = j.zoom;
+      // 🔴 2026-12-03：zoom 是 ZoomState 对象（{kind:'fit-width'} 等），不是 number。
+      // 旧判断 `typeof === "number"` 恒假 ⇒ 崩溃后恢复永远拿不到缩放状态。
+      if (j.zoom && typeof j.zoom === "object") merged.zoom = j.zoom;
       return merged;
     } catch { return stored; }
   }
@@ -2153,7 +2170,12 @@ import { getLogger } from "../core/logger.ts";
 
   /** 切到后台/锁屏：同步记一份，进程被系统回收时也能恢复 */
   function onProgressVisibilityChange() {
-    if (document.visibilityState === "hidden") writeProgressJournalSync();
+    if (document.visibilityState === "hidden") {
+      // 同步 journal（一定成功）+ 异步落盘（尽力）。移动端切后台后进程随时被回收，
+      // 只写 journal 会有「备份落后于真实位置」的窗口；补一次 flush 把差距缩到 0。
+      writeProgressJournalSync();
+      void flushProgressSave();
+    }
   }
 
   /** 读取思源笔记实际 CSS 变量（用于「跟随思源」主题的背景/文字色同步） */
@@ -3873,7 +3895,16 @@ import { getLogger } from "../core/logger.ts";
         if (relocReason && relocReason !== "navigation" && relocReason !== "anchor") {
           releaseRelayoutAnchor();
         }
-        const frac = typeof d?.fraction === "number" ? d.fraction : 0;
+        // 🔴 2026-12-03 进度丢失修复（二）：fraction 缺失**不能当 0**。
+        //
+        // foliate 的 relocate 在「已渲染但无页面」阶段（重排、双页 spread 切换、
+        // 字体加载后回流、stabilize 分栏）会派发**不带 fraction** 的事件
+        // （paginator.js `#afterScroll` 的两个分支都不命中时 detail 里没有 fraction）。
+        // 旧代码 `? d.fraction : 0` 把它当 0% 存进存储 ⇒ 下次开书
+        // `if (saved.fraction)` 为假 ⇒ showTextStart ⇒ **回到全书开头**。
+        // 这正是「有时记得住、有时要重看」最直接的成因。
+        const hasFrac = typeof d?.fraction === "number" && Number.isFinite(d.fraction);
+        const frac = hasFrac ? d.fraction : progress; // 缺失时沿用上一次的 UI 值，不闪 0%
         progress = frac;
         if (!dragging) progressText = fmtPct(frac);
         totalSections = view.book?.sections?.length ?? 0;
@@ -3928,7 +3959,15 @@ import { getLogger } from "../core/logger.ts";
         // 若不把它算作活跃，静止阅读会被判空闲而停表（从「多计」翻成「少计」）。
         markReaderActivity();
         // [REword patch 2026-08-29] PDF 缩放状态一并保存
-        const savePayload: any = { cfi: d?.cfi, fraction: frac };
+        //
+        // 🔴 2026-12-03：位置字段按「真拿到才写」来组装。
+        // `saveProgress` 是合并式写入（undefined 视为「本次不涉及」），所以
+        // 这里少写一个字段 = 保留存储里的旧值，比写 0 / 写 undefined 都安全。
+        // 旧写法 `{ cfi: d?.cfi, fraction: frac }` 在 cfi 缺失时传 undefined 尚可，
+        // 但 fraction 缺失时传的是 0 ⇒ 把存储里的真实位置抹成 0%。
+        const savePayload: any = {};
+        if (hasFrac) savePayload.fraction = frac;
+        if (typeof d?.cfi === "string" && d.cfi) savePayload.cfi = d.cfi;
         if (isPdfBook()) {
           savePayload.zoom = currentZoom;
           // 2026-09-09 修复：显式页码（1-based）。fraction 在 fixed-layout 下是页尾
@@ -3947,7 +3986,12 @@ import { getLogger } from "../core/logger.ts";
         // 之后无论 fraction 是否为 0 都保存 —— 用户回到第一页也是有效进度。
         if (skipNextRelocateSave) {
           skipNextRelocateSave = false;
-        } else {
+        } else if (progressRestoreInFlight) {
+          // 恢复期（openView → init 落位）的 relocate 一律不落盘：
+          // 这期间报的 fraction 是「还没分页」的 0，存下去就是进度归零。
+          // 落位完成后 openBook 会按实际落点回写一次。
+        } else if (Object.keys(savePayload).length) {
+          // 空 payload 不必进防抖队列（合并式写入下它只会刷新 lastReadAt）
           scheduleProgressSave(savePayload);
         }
         attachAllContentDocs();
@@ -3991,6 +4035,7 @@ import { getLogger } from "../core/logger.ts";
       markStage("foliate view.open（解析书籍文件）");
       // 开书首个 relocate 只反映「解析完成」，不是用户位置；吞掉这一次落盘。
       skipNextRelocateSave = true;
+      progressRestoreInFlight = true; // 恢复期闸门：落位前所有 relocate 只更新屏幕、不落盘
       // R1 收敛：按格式打开统一走 DocumentLoader → 适配器（行为等价于旧 view.open 分支）
       await DocumentLoader.openView(view, { bookId, name, file, title: meta.title });
       // 2026-09-02 中和书内 @font-face 的非法 scheme src；2026-10-06 兼做竖排标点替换。
@@ -4020,17 +4065,100 @@ import { getLogger } from "../core/logger.ts";
       // PDF 改用显式页码恢复：fraction = (page-1)/N（PDF 每页 section.size=1000 均一），
       // getSection 精确回到该页起点。无 page 字段的旧数据回落 fraction（仍偏差 1 页内）。
       const pdfTotalSections = isPdfBook() ? (view.book?.sections?.length ?? 0) : 0;
+      // 🔴 2026-12-03 进度恢复重写：**优先 CFI**，fraction 只做兜底。
+      //
+      // 旧逻辑只有 `else if (saved?.fraction)`：
+      //   ① 用 falsy 判断 —— fraction 恰好是 0 的合法位置（书开头附近）会被当成
+      //      「没有进度」；
+      //   ② 完全没有用 `saved.cfi`，而 cfi 才是元素级精确位置。
+      //      存储里确实存在「有 cfi、没有 fraction」的记录（旧版本某些路径只写进 cfi），
+      //      这类书每次打开都从第一页开始读 —— 用户看到的就是「进度没记住」。
+      //
+      // 现在：PDF 用页码 → EPUB 用 cfi（先 resolveNavigation 探活，避免书文件变过后
+      // cfi 失效直接落到开头）→ fraction → 文字开头。
+      let restoredBy: "page" | "cfi" | "fraction" | "start" = "start";
       if (isPdfBook() && saved?.page && saved.page > 0 && pdfTotalSections > 0) {
         const frac = Math.min((saved.page - 1) / pdfTotalSections, 0.999);
         await view.init({ lastLocation: { fraction: frac }, showTextStart: false });
-      } else if (saved?.fraction) {
+        restoredBy = "page";
+      } else if (typeof saved?.cfi === "string" && saved.cfi.startsWith("epubcfi(")) {
+        // 探活：cfi 能不能解析出一个合法 section？解析不了（书更新过 / cfi 损坏）
+        // 就退回 fraction，绝不硬 init 一个无效目标（那会走 foliate 的 else 分支到首页）。
+        let cfiOk = false;
+        try {
+          const nav = (view as any).resolveNavigation?.(saved.cfi);
+          const totalSec = view.book?.sections?.length ?? 0;
+          cfiOk = !!nav && typeof nav.index === "number" && nav.index >= 0
+            && (!totalSec || nav.index < totalSec);
+        } catch { cfiOk = false; }
+        if (cfiOk) {
+          await view.init({ lastLocation: saved.cfi, showTextStart: false });
+          restoredBy = "cfi";
+        }
+      }
+      if (restoredBy === "start" && typeof saved?.fraction === "number") {
         await view.init({ lastLocation: { fraction: saved.fraction }, showTextStart: false });
-      } else {
+        restoredBy = "fraction";
+      }
+      if (restoredBy === "start") {
         await view.init({ showTextStart: true });
+      }
+      // init 落位后按**实际落点**回写一次。
+      // 目的：翻掉 openView→init 期间那些「还没有真实页面」的中间 relocate 写下的
+      // 脏位置（它们要么缺 fraction 被跳过，要么落在首页），让存储与屏幕一致。
+      //
+      // ⚠️ 回写必须有闸门：cfi 可能语法合法但元素已不存在（书换过版本），
+      //    foliate 的 goTo 失败只会 console.error 不会抛，init 照样返回 ——
+      //    此时落点在第一页，若无条件回写就把**好数据改成 0%**。
+      //    所以只在「落点与存档位置接近」时才敢覆盖（0.08 已远大于同一位置的算法误差）。
+      if (restoredBy !== "start") {
+        const savedFrac = typeof saved?.fraction === "number" ? saved.fraction : null;
+        const readLanded = () => {
+          const l: any = (view as any).lastLocation;
+          const f = typeof l?.fraction === "number" && Number.isFinite(l.fraction) ? l.fraction : null;
+          return { l, f };
+        };
+        const isTrusted = (f: number | null) =>
+          f != null && (restoredBy === "page" || savedFrac == null || Math.abs(f - savedFrac) < 0.08);
+
+        let { l: landed, f: landedFrac } = readLanded();
+        // 第二道保险：cfi 语法合法但落点明显不在存档位置（元素被删 / 书换版本 /
+        // resolveCFI 只解出章节却 anchor 失败）⇒ 用 fraction 再试一次 goTo。
+        // 这里用 goTo 而不是第二次 init：init 会重置 renderer 与 history，代价太大。
+        if (!isTrusted(landedFrac) && restoredBy === "cfi" && savedFrac != null && savedFrac > 0.01) {
+          console.warn("[REword] cfi 落点不可信，改用 fraction 重试", { savedFrac, landedFrac });
+          try {
+            await (view as any).goTo({ fraction: savedFrac });
+            const after = readLanded();
+            landed = after.l;
+            landedFrac = after.f;
+            restoredBy = "fraction";
+          } catch { /* 重试失败：保持现状，下面按不可信处理（不回写） */ }
+        }
+        const fix: any = {};
+        if (isTrusted(landedFrac)) {
+          fix.fraction = landedFrac;
+          if (typeof landed?.cfi === "string" && landed.cfi) fix.cfi = landed.cfi;
+        } else {
+          // 异常路径才打日志：落点不可信时不覆盖存储。
+          console.warn("[REword] 恢复落点与存档偏差过大，不回写进度", {
+            restoredBy, savedFrac, landedFrac,
+          });
+        }
+        if (Object.keys(fix).length) scheduleProgressSave(fix);
       }
       console.log("[REword] openBook view.init 完成", {
         sections: view.book?.sections?.length ?? 0,
+        restoredBy,
+        savedFraction: saved?.fraction,
+        landedFraction: (view as any).lastLocation?.fraction,
+        savedCfi: saved?.cfi ? String(saved.cfi).slice(0, 40) : "",
       });
+      // 落位完成：解除恢复期闸门。此后（用户翻页 / 滚动）的 relocate 正常落盘。
+      // skipNextRelocateSave 一并清掉 —— 它的「吞首次」职责已被恢复期闸门覆盖，
+      // 若留在 true 会把用户落位后的**第一次真实翻页**也吞掉。
+      progressRestoreInFlight = false;
+      skipNextRelocateSave = false;
       markStage("构建目录/章节标记");
       try {
         // [2026-09-01] Phase 1:PDF 与 EPUB 走不同数据源,但 tocItems 形态一致
@@ -4126,6 +4254,8 @@ import { getLogger } from "../core/logger.ts";
       }
     } finally {
       stopOpenWatchdog();
+      // 异常路径也要解除恢复期闸门，否则开书失败后正常翻页永远不落盘
+      progressRestoreInFlight = false;
       getLogger().info(`[REword] 开书流程结束（末阶段=${openStage}，总耗时 ${Date.now() - openT0}ms，opened=${opened}）`);
     }
   }
@@ -15575,6 +15705,10 @@ import { getLogger } from "../core/logger.ts";
     if (annReconcileTimer != null) { clearTimeout(annReconcileTimer); annReconcileTimer = null; }
     // 2026-09-09 修复：关闭时立即落盘挂起的进度（此前只 clearTimeout 直接丢弃，
     // 连续快速翻页后立即关闭 → 最后位置从未写盘 → 恢复落后几页）
+    // 2026-12-03：先同步写 journal 再异步落盘。关页签/切书时 IndexedDB 那侧
+    // （store.save → plugin.saveData）可能来不及完成，journal 是同步 localStorage，
+    // 一定能落；下次开书 withJournalProgress 会取两者中更新的那个。
+    writeProgressJournalSync();
     void flushProgressSave();
     if (selReadTimer) clearTimeout(selReadTimer);
     // 2026-10-14 P1：取消挂起的实时手柄刷新帧（组件销毁后不能再写状态）。
