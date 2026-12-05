@@ -6,9 +6,9 @@
  * 封面提取、进度与批注全部沿用本地书架那套，云端不额外发明第二条阅读通路。
  */
 
-import { CloudError } from "./cloud-http.ts";
-import { listWebdavDir, statWebdav, webdavHeaders, webdavUrlFor } from "./webdav-client.ts";
-import { listS3Dir, s3ObjectKey, s3Signed, statS3 } from "./s3-client.ts";
+import { CloudError, cloudFetch, pickHeader } from "./cloud-http.ts";
+import { listWebdavDir, statWebdav, webdavHeaders, webdavUrlFor, putWebdav, ensureDirsWebdav, deleteWebdav } from "./webdav-client.ts";
+import { listS3Dir, s3ObjectKey, s3Signed, statS3, putS3Multipart, deleteS3, type UploadProgress } from "./s3-client.ts";
 import { downloadChunked } from "./range-download.ts";
 import type { CloudAccount, RemoteEntry, S3Account, WebDavAccount } from "./cloud-types.ts";
 
@@ -28,9 +28,21 @@ export async function listCloud(acct: CloudAccount, rel: string): Promise<Remote
 }
 
 /** 单个文件大小（S3 用 HEAD，WebDAV 优先 PROPFIND Depth:0） */
-async function statCloud(acct: CloudAccount, rel: string): Promise<number> {
+export async function statCloud(acct: CloudAccount, rel: string): Promise<number> {
   if (isWebdav(acct)) return (await statWebdav(acct, rel)).size;
   return (await statS3(acct, rel)).size;
+}
+
+/** 带 ETag 的 stat：同步引擎靠它做"内容没变就跳过"的短路 */
+export async function statCloudWithEtag(
+  acct: CloudAccount,
+  rel: string
+): Promise<{ size: number; etag: string }> {
+  if (isWebdav(acct)) {
+    const s = await statWebdav(acct, rel);
+    return { size: s.size, etag: s.etag };
+  }
+  return statS3(acct, rel);
 }
 
 /** 每片请求（含重签名/重取 Basic 头） */
@@ -94,4 +106,61 @@ export async function testCloud(acct: CloudAccount): Promise<CloudTestResult> {
     const err: CloudError = e instanceof CloudError ? e : new CloudError(e?.message || String(e));
     return { ok: false, message: err.message || "连接失败", entries: 0 };
   }
+}
+
+/* ============================================================
+ * 写方向门面（2026-12-04）
+ *
+ * 同步引擎只跟下面这三个函数打交道，不直接碰 s3/webdav —— 因为两家的
+ * "写一个文件"语义不一样：S3 要自己决定单片还是 multipart，WebDAV 还要
+ * 先逐级建目录。这层差异只出现在这里。
+ * ============================================================ */
+
+function dirOf(rel: string): string {
+  const i = rel.lastIndexOf("/");
+  return i < 0 ? "" : rel.slice(0, i);
+}
+
+/** 读一个文本文件（manifest / config）。不存在返回 exists:false，不抛错 */
+export async function getCloudText(
+  acct: CloudAccount,
+  rel: string,
+  timeoutMs = 60000
+): Promise<{ text: string; etag: string; exists: boolean }> {
+  const req = await requestFactoryFor(acct, rel)();
+  try {
+    const r = await cloudFetch({ url: req.url, method: "GET", headers: req.headers, timeoutMs });
+    return { text: r.text, etag: pickHeader(r.headers, "etag"), exists: true };
+  } catch (e) {
+    if (e instanceof CloudError && e.status === 404) return { text: "", etag: "", exists: false };
+    throw e;
+  }
+}
+
+/** 写一个文件：≤16 MB 单片，更大自动 multipart（WebDAV 无分片，超限会抛） */
+export async function putCloudBytes(
+  acct: CloudAccount,
+  rel: string,
+  bytes: Uint8Array,
+  contentType = "application/octet-stream",
+  opts: { onProgress?: (p: UploadProgress) => void; shouldAbort?: () => boolean } = {}
+): Promise<{ etag: string }> {
+  if (isWebdav(acct)) {
+    const d = dirOf(rel);
+    if (d) await ensureDirsWebdav(acct, d);
+    const r = await putWebdav(acct, rel, bytes, contentType);
+    opts.onProgress?.({ loaded: bytes.length, total: bytes.length, part: 1, parts: 1 });
+    return r;
+  }
+  return putS3Multipart(acct, rel, bytes, {
+    contentType,
+    onProgress: opts.onProgress,
+    shouldAbort: opts.shouldAbort,
+  });
+}
+
+/** 删文件；不存在算成功（幂等） */
+export async function deleteCloud(acct: CloudAccount, rel: string): Promise<void> {
+  if (isWebdav(acct)) return deleteWebdav(acct, rel);
+  return deleteS3(acct, rel);
 }

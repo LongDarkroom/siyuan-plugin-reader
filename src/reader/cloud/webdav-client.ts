@@ -2,13 +2,15 @@
  * 阅读器 · 云端书库 —— WebDAV provider
  * ----------------------------------------------------------------
  * 2026-11-15 实测：`forwardProxy` 能把 PROPFIND 原样送出（返回 207 + XML），
- * 二进制用 base64 取回可逐字节还原 —— 所以 WebDAV 只需要 PROPFIND + GET 两个动作。
+ * 二进制用 base64 取回可逐字节还原 —— 所以 WebDAV 原本只需要 PROPFIND + GET 两个动作。
  *
- * 只读：不提供 PUT/MKCOL/DELETE。用户的用法是「把书放进网盘目录，插件读」，
- * 反方向写会引入冲突合并问题，而收益（在思源里传书上云）远小于风险。
+ * ## 2026-12-04 起支持写入，但有硬限制
+ * 加了 MKCOL / PUT / DELETE（见文件末尾）。**WebDAV 没有分片上传协议**，
+ * 而内核单次请求体上限约 20 MB ⇒ 超过 16 MB 的书在这个通道下传不上去，
+ * 必须改用 S3。这个限制是协议级的，不是实现偷懒。
  */
 
-import { cloudFetch, pickHeader, CloudError } from "./cloud-http.ts";
+import { cloudFetch, pickHeader, CloudError, MAX_UPLOAD_BYTES } from "./cloud-http.ts";
 import { normalizeDirPath, type RemoteEntry, type WebDavAccount } from "./cloud-types.ts";
 
 const PROPFIND_BODY =
@@ -187,4 +189,72 @@ function parsePropfindSelf(xml: string, selfUrl: string): { size: number; etag: 
 /** 下载用的请求头（Range 由 range-download 逐片附加） */
 export function webdavDownloadHeaders(acct: WebDavAccount): Record<string, string> {
   return webdavHeaders(acct);
+}
+
+/* ============================================================
+ * 写入（2026-12-04 新增）
+ *
+ * ⚠️ WebDAV **没有分片上传协议**，而内核单次请求体上限约 20 MB
+ * （`MAX_UPLOAD_BYTES` = 16 MB 为安全值）。所以超过 16 MB 的书在 WebDAV
+ * 通道下**无法上传** —— 调用方必须提前拦并给出可读提示（见 `putWebdav`）。
+ * 需要传大书请改用 S3 通道（支持 multipart）。
+ * ============================================================ */
+
+/** 建目录；405/301 视为已存在（不同服务器用不同码），409 是父目录缺失必须抛出 */
+export async function mkcolWebdav(acct: WebDavAccount, relPath: string): Promise<void> {
+  const url = webdavUrlFor(acct, relPath, true);
+  try {
+    await cloudFetch({ url, method: "MKCOL", headers: webdavHeaders(acct), timeoutMs: 30000 });
+  } catch (e) {
+    if (e instanceof CloudError && (e.status === 405 || e.status === 301)) return;
+    throw e;
+  }
+}
+
+/** 逐级建目录（a/b/c → a、a/b、a/b/c），已存在的层级会被 mkcol 的幂等规则吃掉 */
+export async function ensureDirsWebdav(acct: WebDavAccount, relDir: string): Promise<void> {
+  const segs = normalizeDirPath(relDir).split("/").filter(Boolean);
+  for (let i = 0; i < segs.length; i++) {
+    await mkcolWebdav(acct, segs.slice(0, i + 1).join("/"));
+  }
+}
+
+/**
+ * 上传一个文件。**超过 `MAX_UPLOAD_BYTES` 直接抛错**，不做静默截断。
+ * @returns 服务器返回的 ETag（可能为空，不同网盘实现不一）
+ */
+export async function putWebdav(
+  acct: WebDavAccount,
+  relPath: string,
+  bytes: Uint8Array,
+  contentType = "application/octet-stream"
+): Promise<{ etag: string }> {
+  if (bytes.length > MAX_UPLOAD_BYTES) {
+    throw new CloudError(
+      `WebDAV 不支持分片上传，单文件上限 ${Math.round(MAX_UPLOAD_BYTES / 1048576)} MB（这个 ${(bytes.length / 1048576).toFixed(1)} MB）。传大书请改用 S3 存储`,
+      0,
+      "webdav_too_large"
+    );
+  }
+  const url = webdavUrlFor(acct, relPath);
+  const r = await cloudFetch({
+    url,
+    method: "PUT",
+    headers: webdavHeaders(acct),
+    payloadBytes: bytes,
+    contentType,
+    timeoutMs: 300000,
+  });
+  return { etag: pickHeader(r.headers, "etag") };
+}
+
+/** 删除文件；404 视为成功（幂等） */
+export async function deleteWebdav(acct: WebDavAccount, relPath: string): Promise<void> {
+  const url = webdavUrlFor(acct, relPath);
+  try {
+    await cloudFetch({ url, method: "DELETE", headers: webdavHeaders(acct), timeoutMs: 60000 });
+  } catch (e) {
+    if (e instanceof CloudError && e.status === 404) return;
+    throw e;
+  }
 }

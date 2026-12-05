@@ -835,6 +835,14 @@ export async function forwardProxyRaw(opts: {
     headers?: Record<string, string>;
     payload?: string;
     contentType?: string;
+    /**
+     * 请求体的编码方式。默认不传 ⇒ 内核按 JSON 序列化 payload（老行为）。
+     *
+     * 传 `base64-std` 时内核先解码成 []byte 再作请求体 —— 这是**上传二进制文件的唯一通路**：
+     * payload 字段是 JSON 字符串，直接塞二进制会被 UTF-8 编码改坏。
+     * 2026-12-04 实测：8/16/20 MB 往返 sha256 一致；24 MB 起内核报 request body too large。
+     */
+    payloadEncoding?: "text" | "base64" | "base64-std" | "base64-url" | "base32" | "base32-std" | "base32-hex" | "hex";
     responseEncoding?: "text" | "base64" | "base64-std" | "base64-url" | "base32" | "base32-std" | "base32-hex" | "hex";
 }): Promise<ForwardProxyRawResult> {
     const headersArr = Object.entries(opts.headers || {}).map(([k, v]) => ({ [k]: v }));
@@ -846,6 +854,7 @@ export async function forwardProxyRaw(opts: {
         headers: headersArr,
         payload: opts.payload || "",
     };
+    if (opts.payloadEncoding) reqBody.payloadEncoding = opts.payloadEncoding;
     if (opts.responseEncoding) reqBody.responseEncoding = opts.responseEncoding;
     const resp: any = await fetchSyncPost("/api/network/forwardProxy", reqBody);
     const data = (resp && resp.data) || {};

@@ -37,6 +37,7 @@
   // 2026-10-11 美化 P1：书架图标改用与划词工具栏同一张生成表（构建期内联的 Tabler SVG）。
   // emoji 的三个问题：跨平台形状不同、彩色 emoji 不跟主题、笔画粗细不可控。
   import { SEL_ICONS } from "./sel-icons.generated.ts";
+  import { kernelCloud } from "./cloud/kernel-cloud.ts";
   // 2026-11-19：顶栏 ⋯ 溢出菜单用的三圆点不在 Tabler 图标库里（`dots` 不存在，
   // gen-sel-icons.mjs 里已注明），只能取 ReaderView 那张手绘表里的 `more`。
   import { ICONS } from "./icons.ts";
@@ -113,11 +114,13 @@
       items: [
         { label: t("阅读统计"), icon: SEL_ICONS.stats, onClick: () => (showStats = true) },
         { label: t("在线书源（OPDS）"), icon: SEL_ICONS.globe, onClick: () => (showOpds = true) },
-        { label: t("云端书库（WebDAV / S3）"), icon: SEL_ICONS.cloudShelf, onClick: () => (showCloud = true) },
+        { label: t("同步"), icon: SEL_ICONS.cloudShelf, onClick: () => (showCloud = true) },
         { label: t("阅读知识图谱"), icon: SEL_ICONS.graph, onClick: () => (showGraph = true) },
         // 2026-11-22 浏览器实测：390px 屏顶栏 scrollWidth 442，「导入」被裁掉 42px。
-        // 与上面 4 个入口同理收进 ⋯；header 里的按钮只在手机档隐藏，fileInput 仍复用。
-        { label: t("导入书架"), icon: SEL_ICONS.add, onClick: () => fileInput?.click() },
+        // 与上面 4 个入口同理收进 ⋯；桌面档保留这条（手机改用悬浮胶囊）。
+        ...(isPhoneBp
+          ? []
+          : [{ label: t("导入书架"), icon: SEL_ICONS.add, onClick: () => fileInput?.click() }]),
         // 2026-12-01：原「引用导入…」降级为「粘贴链接导入」——
         // 主路径已改成「导入 → 复制/链接二选一」，这里只给网络直链和
         // 工作区路径留个兜底入口，不再让普通用户面对一个空路径框。
@@ -747,6 +750,24 @@
     return t("{m}月{d}日", { m: d.getMonth() + 1, d: d.getDate() });
   }
 
+  /** 手机档副行用的相对日期：整行只有几十像素，「11月20日」读不出远近，
+      「3 天前」才知道哪本在晾着。超过一个月退回具体日期，不编造精度。 */
+  function fmtRelDay(ms: number | undefined): string {
+    if (!ms) return "";
+    const now = new Date();
+    const d = new Date(ms);
+    const dayMs = 86400000;
+    // 按「日历天」数差，不按 24h 滚动 —— 昨晚 23 点读的书今天是「昨天」
+    const a = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const b = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const diff = Math.round((a - b) / dayMs);
+    if (diff <= 0) return t("今天");
+    if (diff === 1) return t("昨天");
+    if (diff < 7) return t("{n} 天前", { n: diff });
+    if (diff < 31) return t("{n} 周前", { n: Math.round(diff / 7) });
+    return fmtDate(ms);
+  }
+
   function fmtPct(frac: number | undefined): string {
     if (typeof frac !== "number" || !isFinite(frac)) return t("未读");
     return `${Math.min(100, Math.round(frac * 100))}%`;
@@ -764,11 +785,19 @@
    * 直接把文件选择器递给用户，选原文件后按内容指纹恢复到原书目 ——
    * 进度、批注、笔记绑定都还在。
    */
-  function openBook(bookId: string) {
+  async function openBook(bookId: string) {
     if (missingIds.has(bookId)) {
-      showToast(t("书籍文件已丢失，选择原文件重新导入即可恢复阅读进度"));
-      fileInput?.click();
-      return;
+      /**
+       * 2026-12-05 云端书库：手机上没有这本书的文件是**常态**，不是事故。
+       * 先问一句「云端配置在不在」——在就让阅读器按需下载；不在才退回
+       * 原来的「选原文件重新导入」。
+       */
+      const acct = await kernelCloud().catch(() => null);
+      if (!acct) {
+        showToast(t("书籍文件已丢失，选择原文件重新导入即可恢复阅读进度"));
+        fileInput?.click();
+        return;
+      }
     }
     onOpen(bookId);
   }
@@ -1787,7 +1816,7 @@
     ><span class="reword-shelf-ico reword-shelf-ico--btn">{@html SEL_ICONS.globe}</span></button>
     <button
       class="shelf-icon-btn shelf-hdr-wide"
-      title={t("云端书库（WebDAV / S3）")}
+      title={t("同步")}
       on:click={() => (showCloud = true)}
     ><span class="reword-shelf-ico reword-shelf-ico--btn">{@html SEL_ICONS.cloudShelf}</span></button>
     <button
@@ -2421,6 +2450,7 @@
                 on:touchmove|passive={onCardTouchMove}
                 on:touchend={onCardTouchEnd}
                 on:touchcancel={onCardTouchEnd}
+                on:click={() => isPhoneBp && openBook(book.id)}
               >
                 <!-- 第 1 列：多选时是勾选框，否则是色点（同一格，列数不随模式变） -->
                 <div class="row-lead">
@@ -2429,7 +2459,7 @@
                       class="row-sel"
                       class:on={selectedIds.includes(book.id)}
                       title={t("选择")}
-                      on:click={() => toggleSelect(book.id)}
+                      on:click|stopPropagation={() => toggleSelect(book.id)}
                     >{#if selectedIds.includes(book.id)}<span class="reword-shelf-ico reword-shelf-ico--xs">{@html SEL_ICONS.confirm}</span>{/if}</button>
                   {:else if book.color}
                     <span
@@ -2441,7 +2471,7 @@
                 </div>
                 <!-- 第 2 列「书名」：小封面 + 标题行 + 副行（分组/大小/标签） -->
                 <div class="row-title-line">
-                  <button class="row-cover" title={book.title} on:click={() => openBook(book.id)}>
+                  <button class="row-cover" title={book.title} on:click|stopPropagation={() => openBook(book.id)}>
                     {#if coverUrls[book.id]}
                       <img class="book-cover-img" draggable="false" loading="lazy" decoding="async" src={coverUrls[book.id]} alt={book.title} />
                     {:else}
@@ -2459,7 +2489,7 @@
                         class:reading={(book.status ?? "unread") === "reading"}
                         class:done={book.status === "finished"}
                         title={t("点击切换阅读状态")}
-                        on:click={() => cycleStatus(book)}
+                        on:click|stopPropagation={() => cycleStatus(book)}
                       >{statusLabel(book.status)}</button>
                       {#if book.favorite}<span class="row-fav" title={t("收藏")}><span class="reword-shelf-ico reword-shelf-ico--xs reword-shelf-ico--fill">{@html SEL_ICONS.fav}</span></span>{/if}
                     </div>
@@ -2473,7 +2503,7 @@
                         class:reading={(book.status ?? "unread") === "reading"}
                         class:done={book.status === "finished"}
                         title={t("点击切换阅读状态")}
-                        on:click={() => cycleStatus(book)}
+                        on:click|stopPropagation={() => cycleStatus(book)}
                       >{statusLabel(book.status)}</button>
                       <!-- [2026-08-29] P2:组 chip(放最前) -->
                       {#if book.groupId}
@@ -2488,7 +2518,25 @@
                           <span class="row-dot">·</span>
                         {/if}
                       {/if}
+                      <!-- 2026-12-05 手机档 L1 元信息行：格式 · 大小 · 累计时长 · 最近阅读。
+                           分组名与标签让位（左侧 3px 色条已经代表分组，分组栏就在旁边），
+                           腾出的宽度用来回答「读过多少、上次什么时候碰它」——
+                           这两项此前在手机上被 @container(620) 整列砍掉，是「列表太素」的主因。
+                           文件丢失的书没有时长/最近阅读可信，不再挤这两段。 -->
+                      {#if isPhoneBp}
+                        <span>{book.format.toUpperCase()}</span>
+                        <span class="row-dot">·</span>
+                      {/if}
                       <span>{fmtSize(book.size)}</span>
+                      {#if isPhoneBp && !missingIds.has(book.id)}
+                        {#if book.readingTimeMs}
+                          <span class="row-dot">·</span>
+                          <span>{fmtTime(book.readingTimeMs)}</span>
+                        {/if}
+                        {#if book.lastReadAt}
+                          <span class="row-m-lastread">{fmtRelDay(book.lastReadAt)}</span>
+                        {/if}
+                      {/if}
                       {#if book.tags?.length}
                         <span class="row-tag-chips">
                           {#each book.tags.slice(0, 2) as t}
@@ -2530,8 +2578,58 @@
             {/each}
           </div>
         {/if}
+        <!-- 2026-12-05 稀疏态引导（仅手机档）：书架只有 1–4 本时整屏大片空白，
+             而用户只知道「导入本机文件」这一条来路 —— 在线书源和粘贴链接
+             都埋在 ⋯ 菜单里。判据是「整个书架不足 5 本」而不是「当前列表不足 5 本」——
+             搜索/筛选出来的少数几本不需要劝用户加书，空书架另有专门空态。 -->
+        {#if isPhoneBp && !hasFilter && books.length > 0 && books.length < 5}
+          <div class="shelf-guide">
+            <div class="shelf-guide-title">{t("想让书架再多几本？")}</div>
+            <div class="shelf-guide-hint">{t("三种方式都能把书收进来，进度与批注记在本地")}</div>
+            <button class="shelf-guide-card" on:click={() => fileInput?.click()}>
+              <span class="reword-shelf-ico reword-shelf-ico--xl">{@html SEL_ICONS.add}</span>
+              <span class="shelf-guide-body">
+                <span class="shelf-guide-name">{t("导入本机文件")}</span>
+                <span class="shelf-guide-desc">{t("EPUB / MOBI / AZW3 / PDF / TXT")}</span>
+              </span>
+              <span class="shelf-guide-arrow reword-shelf-ico reword-shelf-ico--sm">{@html SEL_ICONS.chevronRight}</span>
+            </button>
+            <button class="shelf-guide-card" on:click={() => (showOpds = true)}>
+              <span class="reword-shelf-ico reword-shelf-ico--xl">{@html SEL_ICONS.globe}</span>
+              <span class="shelf-guide-body">
+                <span class="shelf-guide-name">{t("在线书源")}</span>
+                <span class="shelf-guide-desc">{t("从 OPDS 目录里挑一本直接取")}</span>
+              </span>
+              <span class="shelf-guide-arrow reword-shelf-ico reword-shelf-ico--sm">{@html SEL_ICONS.chevronRight}</span>
+            </button>
+            <button class="shelf-guide-card" on:click={() => (refDialogOpen = true)}>
+              <span class="reword-shelf-ico reword-shelf-ico--xl">{@html SEL_ICONS.cloudFile}</span>
+              <span class="shelf-guide-body">
+                <span class="shelf-guide-name">{t("粘贴链接导入")}</span>
+                <span class="shelf-guide-desc">{t("网盘直链 / 工作区内已有的文件")}</span>
+              </span>
+              <span class="shelf-guide-arrow reword-shelf-ico reword-shelf-ico--sm">{@html SEL_ICONS.chevronRight}</span>
+            </button>
+          </div>
+        {/if}
       </div>
   </div>
+
+  <!-- 2026-12-05 手机档「导入」悬浮胶囊（对标微信读书/Kindle 的常驻导入入口）：
+       导入是书架最高频的动作之一，此前却藏在 ⋯ 菜单第 5 项 —— 用户找不到，
+       顶栏又被实测放不下（390px 屏 scrollWidth 442）。胶囊浮在内容右下角、
+       挂在 .bookshelf-view（position:relative）上，不随 .shelf-main 滚动。 -->
+  {#if isPhoneBp}
+    <button
+      class="shelf-import-fab"
+      disabled={importing}
+      title={t("导入书架")}
+      on:click={() => fileInput?.click()}
+    >
+      <span class="reword-shelf-ico reword-shelf-ico--btn reword-shelf-ico--t">{@html SEL_ICONS.add}</span>
+      <span>{importing ? t("导入中…") : t("导入")}</span>
+    </button>
+  {/if}
 
   {#if fails.length}
     <div class="import-fail-mask">
@@ -2894,9 +2992,9 @@
     <OpdsSearchPanel {store} onOpenBook={onOpen} on:close={() => (showOpds = false)} />
   {/if}
 
-  <!-- 云端书库（WebDAV / S3）：只读远端目录，下载后走 importBook 进本地书架 -->
+  <!-- 同步中心（2026-12-05）：逐本书的云端状态 + 手动上传，配置与远端目录退到二级 -->
   {#if showCloud}
-    <CloudShelfPanel {store} onOpenBook={onOpen} on:close={() => (showCloud = false)} />
+    <CloudShelfPanel {store} on:close={() => (showCloud = false)} />
   {/if}
 
   <!-- C · 阅读知识图谱 / 画布联动：模态面板（自身已含 edit-mask 遮罩） -->
@@ -3280,7 +3378,10 @@
     flex-direction: column;
     gap: 10px;
     min-width: 0;
-    transition: transform 0.15s ease;
+    /* 2026-12-05 悬停闪烁修复：卡片**盒子本身不再位移**。
+       位移下放到封面块与文字块（见下面 @media (hover: hover)），
+       因为悬停判定算的是卡片盒子 —— 盒子一动，压在边缘的指针就会
+       掉出命中区，hover 反复失效/恢复，看到的就是高频闪烁。 */
     /* 2026-11-19 动画：书卡入场级联。
        书架打开是一屏封面同时「啪」地出现 —— 级联入场把这一下摊开，
        视线有落点、界面像有呼吸。延迟按序号递增并**封顶在 18**：
@@ -3298,10 +3399,20 @@
      触屏 WebView 会在 touchstart 那一刻命中 :hover，并一直保持到下次点击别处 ——
      手指沿列表滑动时，每经过一张卡它就上浮 3px + 换阴影（触发布局与重绘），
      体感就是「滑得一抖一抖 / 不跟手」。桌面完全不受影响。 */
+  /* 抬起动画挂在封面块与文字块上，不挂在卡片盒子：
+     盒子一动就会把悬停判定自己踢出去（指针压在边缘时）。 */
+  .book-cover-wrap,
+  .book-info {
+    transition: transform 0.15s ease;
+  }
   @media (hover: hover) {
-    .book-card:hover {
-      /* 2026-10-11 B3：-2px → -3px。2px 在密集网格里会被相邻卡片的阴影吃掉，
-         看起来像「抖了一下」；3px + L3 阴影才读得出是被抬起来了。 */
+    /* 2026-10-11 B3：-2px → -3px。2px 在密集网格里会被相邻卡片的阴影吃掉，
+       看起来像「抖了一下」；3px + L3 阴影才读得出是被抬起来了。
+       2026-12-05：改由两个子块各抬 3px —— 视觉结果不变，但卡片盒子（hover
+       判定的依据）保持不动，指针压在封面上下边缘时不再进入
+       「抬起→指针掉出→弹回→再抬起」的自激循环（真机高频闪烁的成因）。 */
+    .book-card:hover .book-cover-wrap,
+    .book-card:hover .book-info {
       transform: translateY(-3px);
     }
   }
@@ -4424,6 +4535,157 @@
   .bookshelf-view.re-large-phone .bookshelf-header .bookshelf-import-btn {
     display: none;
   }
+  /* ================================================================
+     2026-12-05 P3：手机档「导入」悬浮胶囊
+     ----------------------------------------------------------------
+     为什么是胶囊而不是回到顶栏：390px 屏顶栏实测 scrollWidth 442，导入这颗
+     77px 摆进去必然被裁（2026-11-22 就是因此收进 ⋯ 的）。但「导入」是书架
+     最高频动作，藏在三点菜单第 5 项等于不存在 —— 真机反馈原话：
+     「导入按钮应该在外部第一个就显示，居然在三个点菜单里」。
+     浮在内容右下角的常驻胶囊同时解掉这两头：不占顶栏宽度，且永远可见。
+     ----------------------------------------------------------------
+     · 定位挂在 .bookshelf-view（自带 position:relative），因此不随 .shelf-main 滚动；
+     · bottom 让开 env(safe-area-inset-bottom)（书架跑在 #re-mobile-overlay 里，铺满物理屏）；
+     · z 用 --rz-toolbar(5)：低于底部 action sheet(10000) —— 打开 ⋯/长按菜单时
+       整块 sheet 从下方盖住胶囊，正是想要的层级，不需要 JS 联动隐藏；
+     · 配色复用 .bookshelf-import-btn（primary + on-primary），不新造色。 */
+  .bookshelf-view.re-phone .shelf-import-fab,
+  .bookshelf-view.re-large-phone .shelf-import-fab {
+    position: absolute;
+    right: 14px;
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    z-index: var(--rz-toolbar, 5);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    /* 44px 是触摸下限，不再靠伪元素补 —— 胶囊本身就该是个舒服的目标 */
+    height: 44px;
+    padding: 0 17px 0 14px;
+    border: none;
+    border-radius: var(--reword-radius-pill, 999px);
+    background: var(--b3-theme-primary, #378add);
+    color: var(--b3-theme-on-primary, #fff);
+    font-size: 14px;
+    font-weight: 550;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
+    transition:
+      transform var(--reword-dur-fast) var(--reword-ease),
+      filter var(--reword-dur-fast) var(--reword-ease);
+  }
+  .bookshelf-view.re-phone .shelf-import-fab:active,
+  .bookshelf-view.re-large-phone .shelf-import-fab:active {
+    transform: scale(0.96);
+    filter: brightness(0.94);
+  }
+  .bookshelf-view.re-phone .shelf-import-fab[disabled],
+  .bookshelf-view.re-large-phone .shelf-import-fab[disabled] {
+    opacity: 0.6;
+    cursor: default;
+  }
+  /* 悬浮胶囊的底部让位：挂在滚动容器上，列表/网格/引导卡三种内容都只留一次白。
+     .shelf-main 是 display:block + overflow-y:auto，padding-bottom 计入可滚动溢出
+     （flex 滚动容器才有不生效的老 bug，这里不是）。 */
+  .bookshelf-view.re-phone .shelf-main,
+  .bookshelf-view.re-large-phone .shelf-main {
+    padding-bottom: 76px;
+  }
+  /* 2026-12-05 稀疏态引导卡（仅手机档渲染，markup 里有 isPhoneBp 判断）：
+     整个书架不足 5 本时下方全是空白，这三条来路比空白有用。 */
+  .shelf-guide {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 2px 8px 12px;
+  }
+  .shelf-guide-title {
+    margin-top: 10px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--b3-theme-on-surface, #333);
+  }
+  .shelf-guide-hint {
+    margin: -4px 0 2px;
+    font-size: 12px;
+    color: var(--b3-theme-on-surface-light, #888);
+  }
+  .shelf-guide-card {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 56px;
+    padding: 10px 12px;
+    border: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.08));
+    border-radius: var(--reword-radius-md, 8px);
+    background: var(--b3-theme-surface, #fff);
+    color: var(--b3-theme-on-surface, #333);
+    text-align: left;
+    cursor: pointer;
+    transition:
+      background var(--reword-dur-fast) var(--reword-ease),
+      transform var(--reword-dur-fast) var(--reword-ease);
+  }
+  .shelf-guide-card:active {
+    transform: scale(0.99);
+    background: var(--b3-list-hover, rgba(0, 0, 0, 0.04));
+  }
+  .shelf-guide-body {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .shelf-guide-name {
+    font-size: 14px;
+    font-weight: 550;
+  }
+  .shelf-guide-desc {
+    font-size: 11.5px;
+    color: var(--b3-theme-on-surface-light, #888);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .shelf-guide-arrow {
+    margin-left: auto;
+    flex-shrink: 0;
+    opacity: 0.4;
+  }
+  /* 2026-12-05 顶栏玻璃化（仅手机档）：header + 搜索行融成一条通透的控制带。
+     ------------------------------------------------------------
+     ⚠️ 只允许这一层 backdrop-filter。2026-12-02 已经为「每张书卡一层模糊」
+        掉过帧（4586 行那段回退记录），不能再往列表行里加。
+     ⚠️ 诚实口径：书架的 header/工具栏不在滚动容器 .shelf-main 里，正文不会
+        从它下面穿过，所以这里拿到的是「半透明质感 + 主题色发丝线」，
+        不是「内容在玻璃下滚过」的真玻璃。要后者得把顶栏搬进滚动容器做
+        sticky，属结构改动，另案。
+     粘性 ✕ 的底色用同配方的实心近似，否则顶栏横滑时按钮会从它底下透出来。 */
+  .bookshelf-view.re-phone .bookshelf-header,
+  .bookshelf-view.re-large-phone .bookshelf-header,
+  .bookshelf-view.re-phone .shelf-toolbar,
+  .bookshelf-view.re-large-phone .shelf-toolbar {
+    background: color-mix(in srgb, var(--b3-theme-surface, #fff) 72%, transparent);
+    -webkit-backdrop-filter: blur(14px) saturate(1.25);
+    backdrop-filter: blur(14px) saturate(1.25);
+  }
+  .bookshelf-view.re-phone .shelf-close-btn,
+  .bookshelf-view.re-large-phone .shelf-close-btn {
+    background: color-mix(in srgb, var(--b3-theme-surface, #fff) 72%, var(--b3-theme-background, #fff));
+  }
+  @supports not (color: color-mix(in srgb, red, blue)) {
+    .bookshelf-view.re-phone .bookshelf-header,
+    .bookshelf-view.re-large-phone .bookshelf-header,
+    .bookshelf-view.re-phone .shelf-toolbar,
+    .bookshelf-view.re-large-phone .shelf-toolbar {
+      background: var(--b3-theme-surface, #fff);
+    }
+    .bookshelf-view.re-phone .shelf-close-btn,
+    .bookshelf-view.re-large-phone .shelf-close-btn {
+      background: var(--b3-theme-surface, #fff);
+    }
+  }
   /* 2026-11-19 P2-15：手机档把搜索下限压到 100、排序上限压到 88。
      ⚠️ 2026-11-23 更正：这条**只在 421–480 真能放下一行**（480 时合计 ≈372）。
      401–480 实测单行、搜索框撑到 228，是这一档的最佳区间。 */
@@ -4618,6 +4880,10 @@
         改成**贴左缘的 3px 色条**（绝对定位），把 32px 让给书名；
      ② 多选时那一格要放勾选框，靠 .shelf-list.selecting 切回三列栅格；
      ③ ⋯ 那颗从 36 收到 34，给书名再腾 2px（≤380 档还会再收封面）。 */
+  /* 底部 76 = 胶囊 44 + 下边距 16 + 12 呼吸：滚到底时最后一行要从胶囊下面完整露出来
+     （2026-12-05 真机：不加这条，最后一行与胶囊重叠 44px）。
+     ⚠️ 留白挂在**滚动容器 .shelf-main**上，不是 .shelf-list：挂列表里的话，
+        稀疏态引导卡会被这 76px 顶到屏幕中间（实测行底到卡片空出 78px）。 */
   .bookshelf-view.re-phone .shelf-list,
   .bookshelf-view.re-large-phone .shelf-list {
     padding: 6px 8px;
@@ -4629,20 +4895,44 @@
     /* 左边 10：留给那条 3px 色条，否则色条会压住封面 */
     padding: 10px 8px 10px 10px;
   }
-  /* 进度条在手机上一律不显示（原本只在 ≤400 才下线，401–430 又冒出来，
-     跨度 1px 就换一套列结构）。它只有 3px 高、没有百分比也没有标签，
-     62px 换来的信息量不如多两个字书名 —— 状态胶囊的「在读」已经把
-     「这本书读过没读过」讲完了，具体进度进书里看。
-     ⚠️ 不隐藏的话两列栅格里它会变成第三个子元素、被挤到第二行（430 实测行高 120）。 */
-  .bookshelf-view.re-phone .row-pbar,
-  .bookshelf-view.re-large-phone .row-pbar {
-    display: none;
+  /* 2026-12-05 L1：手机档的进度从「整列砍掉」改成「贴着行底的一条通宽细线」。
+     ------------------------------------------------------------
+     旧做法（2026-12-02）是直接 display:none，理由是「3px 高、没有百分比、
+     62px 列换不来信息量」—— 砍掉宽度是对的，但连带把「读到哪儿了」这个
+     手机上最该回答的问题也砍了，整屏列表因此全是一个灰度，也就是用户说的「太素」。
+     现在它不占任何一列：落到栅格第二行、横跨整个书名列，宽度跟着行走。
+     ⚠️ 必须显式 grid-column:1 / grid-row:2 —— 两列栅格里它是第三个流内子元素，
+        自动排布会挤到 (2,1) 把 ⋯ 顶到下一行（430 实测行高 120 就是这么来的）。
+     ⚠️ 多选态（.selecting）是三列窄行，这里继续隐藏，保证一屏还是 9 行。 */
+  .bookshelf-view.re-phone .shelf-list:not(.selecting) .row-pbar,
+  .bookshelf-view.re-large-phone .shelf-list:not(.selecting) .row-pbar {
+    display: block;
+    grid-column: 1;
+    grid-row: 2;
+    height: 3px;
+    border-radius: 2px;
+  }
+  .bookshelf-view.re-phone .shelf-list:not(.selecting) .row-pbar > i,
+  .bookshelf-view.re-large-phone .shelf-list:not(.selecting) .row-pbar > i {
+    border-radius: 2px;
+    /* 实心进度色在手机 2x 屏上偏艳，压一点亮度，和左侧 3px 分组色条同层级 */
+    background: var(--b3-theme-primary, #378add);
+    opacity: 0.85;
+  }
+  .bookshelf-view.re-phone .shelf-row,
+  .bookshelf-view.re-large-phone .shelf-row {
+    /* 进度线独占一行，7px 行距 = 视觉上离元信息行 7px、离行底 1px 描边 7px */
+    row-gap: 7px;
   }
   .bookshelf-view.re-phone .shelf-list.selecting .shelf-row,
   .bookshelf-view.re-large-phone .shelf-list.selecting .shelf-row {
     grid-template-columns: 22px minmax(0, 1fr) auto;
     gap: 8px;
     padding-left: 8px;
+  }
+  .bookshelf-view.re-phone .shelf-list.selecting .row-pbar,
+  .bookshelf-view.re-large-phone .shelf-list.selecting .row-pbar {
+    display: none;
   }
   .bookshelf-view.re-phone .shelf-row > .row-lead,
   .bookshelf-view.re-large-phone .shelf-row > .row-lead {
@@ -4722,10 +5012,37 @@
   .bookshelf-view.re-large-phone .row-actions {
     gap: 8px;
   }
+  /* 2026-12-05：手机档去掉行内「续读/开始」实心钮，整行即入口。
+     ------------------------------------------------------------
+     触屏 App 里一行书就是一个可点对象（微信读书、Kindle 都没有行内按钮）；
+     这颗钮占 80px 还把行尾撑成「按钮 + ⋯」两坨，视觉上像表格操作列。
+     配套：.shelf-row 上有 on:click={isPhoneBp && openBook}，
+     封面 / 状态胶囊 / 勾选框 / ⋯ 都已 stopPropagation，不会二次触发；
+     长按 550ms 弹菜单的路径由 onCardTouchEnd 的 preventDefault 吞掉合成 click。
+     桌面档行为完全不变（钮仍在，行不响应点击）。 */
   .bookshelf-view.re-phone .row-btn,
   .bookshelf-view.re-large-phone .row-btn {
-    padding: 7px 13px;
-    font-size: 13px;
+    display: none;
+  }
+  /* L1 元信息行让位：分组名靠左侧 3px 色条代表，标签在手机上没有可读宽度 */
+  .bookshelf-view.re-phone .row-group-chip,
+  .bookshelf-view.re-large-phone .row-group-chip {
+    display: none;
+  }
+  .bookshelf-view.re-phone .row-group-chip + .row-dot,
+  .bookshelf-view.re-large-phone .row-group-chip + .row-dot,
+  .bookshelf-view.re-phone .row-tag-chips,
+  .bookshelf-view.re-large-phone .row-tag-chips {
+    display: none;
+  }
+  /* 最近阅读贴到行尾：左边是「这本书是什么」，右边是「什么时候碰它」，
+     中间自然留出呼吸，整行读起来像一条状态栏而不是一串数据。 */
+  .bookshelf-view.re-phone .row-m-lastread,
+  .bookshelf-view.re-large-phone .row-m-lastread {
+    margin-left: auto;
+    padding-left: 8px;
+    flex-shrink: 0;
+    opacity: 0.75;
   }
   .bookshelf-view.re-phone .row-more-btn,
   .bookshelf-view.re-large-phone .row-more-btn {
@@ -5204,6 +5521,50 @@
       content: "";
       position: absolute;
       inset: -6px;
+    }
+    /* 2026-12-05 补齐审计里剩下的四类小目标，口径与上面一致：视觉尺寸不动，
+       只用伪元素把热区撑到 44。纵向给足、横向克制 ——
+       .row-status-chip 与元信息文字挤在同一行，横向扩边会「截走」邻格的点击，
+       所以只上下各 +11（21 → 43），不横向铺。 */
+    .book-fav,
+    .book-icon-btn,
+    .book-overlay-primary,
+    .row-status-chip,
+    .shelf-batch-btn,
+    .shelf-chip-x {
+      position: relative;
+    }
+    /* 30×30 / 28×28 的图标钮：四周等量扩 */
+    .book-fav::after,
+    .book-icon-btn::after {
+      content: "";
+      position: absolute;
+      inset: -8px;
+    }
+    /* 状态胶囊 46×21：只补高度 */
+    .row-status-chip::after {
+      content: "";
+      position: absolute;
+      inset: -12px 0;
+    }
+    /* 网格卡片浮层主按钮 93×29：只补高度，横向留给邻居 */
+    .book-overlay-primary::after {
+      content: "";
+      position: absolute;
+      inset: -8px 0;
+    }
+    /* 批量条 / 筛选胶囊的 ✕：孤立控件，直接长个儿（18px 的 ✕ 手指点不中） */
+    .shelf-batch-btn {
+      min-height: 34px;
+      padding: 0 12px;
+    }
+    .shelf-chip-x {
+      position: relative;
+    }
+    .shelf-chip-x::after {
+      content: "";
+      position: absolute;
+      inset: -12px;
     }
   }
 

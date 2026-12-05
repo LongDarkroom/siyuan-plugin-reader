@@ -128,9 +128,9 @@ const ICONS = [
   { key: "noteBound", file: "file-text", label: "书架·已绑定笔记发送目标（原 📄）" },
   // 2026-11-15 云端书库面板内部：file 与 noteBound 的 file-text 刻意不同形，
   // 前者是远端条目类型标记（16px 下要一眼区分「这是文件」），后者是本地笔记绑定。
+  // 2026-12-05：面板收敛成单页，「拉取到本地」「刷新」两枚随浏览页一起下线
+  // （smoke-sel-icons 会判死配置，删页面必须同步删清单）。
   { key: "cloudFile", file: "file", label: "云端书库·文件行" },
-  { key: "cloudFetch", file: "cloud-download", label: "云端书库·拉取到本地" },
-  { key: "refresh", file: "refresh-cw", label: "云端书库·刷新（refresh 在图标库不存在，必须用 refresh-cw）" },
   // 空态与兜底（尺寸由 CSS 放大，生成物本身仍是 16）
   { key: "dropImport", file: "inbox", label: "书架·拖拽导入（原 📥）" },
   { key: "bookFallback", file: "book", label: "书架·OPDS 无封面兜底（原 📖）" },

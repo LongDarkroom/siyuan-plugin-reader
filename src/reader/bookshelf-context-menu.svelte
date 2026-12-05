@@ -269,90 +269,163 @@
 </div>
 
 <style>
+  /*
+   * ===================== 观感（2026-12-05 重做） =====================
+   *
+   * 上一版是「系统默认右键菜单」的形态：6px 圆角、4px 上下留白、hover 底色
+   * 直接铺满整行到描边（直角切边）、分隔线密到和文字撞在一起、图标与文字
+   * 只隔 8px。十项排下来像一张表格，读不出分组。
+   *
+   * 这一版按现代浮层的语法重排（与书架 12px 圆角、L3 阴影同一档）：
+   *  · 容器 12px 圆角 + 6px 内边距，item 用 7px 圆角自己浮起来 —— hover
+   *    是「一块圆角高亮」而不是「一条横贯的灰带」；
+   *  · item 定高 32px（不用 padding 撑），十个项的基线完全对齐；
+   *  · 图标固定 16px 槽、走次级文字色，hover 时和文字一起提到正文色；
+   *  · 分隔线左右各缩进 10px，不碰到描边，视觉上是「分组」不是「表格线」；
+   *  · 危险项文字往正文色混 30% —— 思源浅色主题的 error 是 #e1717c，
+   *    压在同色 12% 底上只有 2.7:1，纯色字根本读不清。
+   *
+   * ⚠️ 动效只走 CSS transition（项目铁律：零 Svelte transition 指令），
+   * 时长/曲线取 --reword-dur-* / --reword-ease，令牌拿不到时用兜底值。
+   */
+
+  .shelf-context-menu,
+  .shelf-menu-submenu {
+    box-sizing: border-box;
+    background: var(--b3-theme-background, #fff);
+    border: 1px solid color-mix(in srgb, var(--b3-theme-on-background, #333) 9%, transparent);
+    border-radius: 12px;
+    padding: 6px;
+    color: var(--b3-theme-on-background, #333);
+    font-size: 13px;
+    user-select: none;
+    /* 三层叠出来的「浮起来」：贴边的一层负责描出轮廓（深色主题下也成立），
+       中间一层是近距投影，最外一层是大半径的软阴影。单层阴影要么糊、要么假。 */
+    box-shadow:
+      0 0 0 0.5px rgba(0, 0, 0, 0.04),
+      0 3px 8px rgba(0, 0, 0, 0.07),
+      0 14px 34px -10px rgba(0, 0, 0, 0.26);
+    /* 出现时淡入：右键菜单是「凭空冒出来」的，硬切会让人先找一下再确认。
+       ⚠️ 只做 opacity —— 菜单是 position:fixed，加 transform 会让它的
+       fixed 子元素（子菜单）改吃父级做包含块，定位整体偏掉。 */
+    animation: shelf-menu-in var(--reword-dur-fast, 150ms) var(--reword-ease, ease);
+  }
+  @keyframes shelf-menu-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .shelf-context-menu,
+    .shelf-menu-submenu {
+      animation: none;
+    }
+  }
   .shelf-context-menu {
     position: fixed;
     z-index: 10000;
-    min-width: 180px;
-    max-width: 260px;
-    background: var(--b3-theme-background, #fff);
-    border: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.15));
-    border-radius: 6px;
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.2);
-    padding: 4px 0;
-    font-size: 13px;
-    color: var(--b3-theme-on-background, #333);
-    user-select: none;
+    min-width: 208px;
+    max-width: 288px;
+    /* 菜单项多时（分组菜单有十几项）不许溢出视口：滚动自己也比截断好 */
+    max-height: calc(100vh - 24px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .shelf-menu-item {
     display: flex;
     align-items: center;
+    gap: 10px;
+    box-sizing: border-box;
     width: 100%;
-    background: none;
+    /* 定高：不用 padding 撑行高，图标 16px 与文字 13px 混排时行高才一致 */
+    height: 32px;
+    padding: 0 10px;
     border: none;
-    padding: 6px 12px;
-    cursor: pointer;
+    border-radius: 7px;
+    background: none;
     color: inherit;
     font: inherit;
     text-align: left;
-    gap: 8px;
-    line-height: 1.3;
     white-space: nowrap;
+    cursor: pointer;
+    transition: background-color var(--reword-dur-fast, 150ms) var(--reword-ease, ease);
   }
   .shelf-menu-item:hover:not(.disabled) {
+    /* R1：交互态底色必须用 --b3-list-hover（七套主题全有定义），
+       --b3-theme-background-light 在 Neo/Asri 下与底色 ΔRGB = 0，等于没反馈。 */
     background: var(--b3-list-hover, rgba(55, 138, 221, 0.14));
     color: var(--b3-theme-on-background, #333);
   }
+  .shelf-menu-item.active {
+    font-weight: 500;
+  }
   .shelf-menu-item.danger {
-    color: var(--b3-theme-error, #e24b4a);
+    /* 76%：浅色主题往深里压（#e1717c 压在白底上只有 2.7:1），
+       深色主题往亮里抬（往 on-background 混 = 往白里混）——同一行代码两边都对。 */
+    color: color-mix(in srgb, var(--b3-theme-error, #e24b4a) 76%, var(--b3-theme-on-background, #333));
   }
   .shelf-menu-item.danger:hover:not(.disabled) {
-    background: rgba(226, 75, 74, 0.12);
-    color: var(--b3-theme-error, #e24b4a);
+    background: color-mix(in srgb, var(--b3-theme-error, #e24b4a) 12%, transparent);
+    color: color-mix(in srgb, var(--b3-theme-error, #e24b4a) 88%, var(--b3-theme-on-background, #333));
   }
   .shelf-menu-item.disabled {
-    opacity: 0.45;
+    opacity: 0.42;
     cursor: not-allowed;
   }
   .shelf-menu-item.has-submenu {
     position: relative;
   }
+  /* 图标槽固定 16px：注入的 svg 由全局 .reword-shelf-ico 定尺寸，
+     这里只负责「居中 + 层次」。
+     层次用「正文色 55% 透明度」而不是固定灰：思源的 on-surface-light 在
+     深色主题里几乎是白的，图标和文字会糊成一片；按文字色稀释则两套主题都
+     自然低一档。hover 时补满，图标和文字一起「亮起来」。 */
   .shelf-menu-icon {
-    flex-shrink: 0;
-    width: 16px;
-    text-align: center;
-    font-size: 13px;
+    flex: 0 0 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: color-mix(in srgb, var(--b3-theme-on-background, #333) 55%, transparent);
+    transition: color var(--reword-dur-fast, 150ms) var(--reword-ease, ease);
+  }
+  .shelf-menu-item:hover:not(.disabled) .shelf-menu-icon {
+    color: var(--b3-theme-on-background, #333);
+  }
+  /* 危险项：图标跟着文字走，不稀释（红本身已经是弱色，再淡就看不见了） */
+  .shelf-menu-item.danger .shelf-menu-icon,
+  .shelf-menu-item.danger:hover:not(.disabled) .shelf-menu-icon {
+    color: currentColor;
   }
   .shelf-menu-label {
     flex: 1;
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  /* 箭头与勾统一贴右缘：margin-left:auto 比定宽 margin 稳，
+     label 长短变化时右侧指示块的位置不会跟着漂。 */
   .shelf-menu-arrow {
     flex-shrink: 0;
-    font-size: 9px;
+    margin-left: auto;
     color: var(--b3-theme-on-surface-light, #888);
-    margin-left: 8px;
   }
   .shelf-menu-check {
     flex-shrink: 0;
-    font-size: 11px;
+    margin-left: auto;
     color: var(--b3-theme-primary, #378add);
-    margin-left: 8px;
   }
+  /* 分隔线两侧缩进 10px：贴着卡片内边距，看起来是「分组」而不是「表格框线」 */
   .shelf-menu-divider {
     height: 1px;
-    background: var(--b3-border-color, rgba(0, 0, 0, 0.08));
-    margin: 4px 0;
+    /* 上下 6px：太贴会让相邻两项看起来还是一组，太松又像两条断开的菜单 */
+    margin: 6px 10px;
+    background: color-mix(in srgb, var(--b3-theme-on-background, #333) 9%, transparent);
   }
   .shelf-menu-submenu {
     position: fixed;
     z-index: 10001;
-    min-width: 160px;
-    background: var(--b3-theme-background, #fff);
-    border: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.15));
-    border-radius: 6px;
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.2);
-    padding: 4px 0;
+    min-width: 176px;
+    max-height: calc(100vh - 24px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
   /* 2026-10-24 移动端适配 Phase 4：手机上右键菜单（长按/⋯ 唤起）转为底部 action sheet。
      !important 压过 inline left/top（组件按点击点定位，手机上贴边易溢出）。 */
@@ -364,12 +437,18 @@
     top: auto !important;
     bottom: calc(12px + env(safe-area-inset-bottom, 0px)) !important;
     max-width: none;
+    /* sheet 形态：圆角收到 14px，底部贴屏更稳（手机上 12px 会显得方） */
+    border-radius: 14px;
   }
+  /* 触屏没有 hover，行高按 44px 的点击目标给 */
   :global(body.re-w600) .shelf-menu-item {
+    height: auto;
     min-height: 44px;
+    border-radius: 10px;
   }
   /* 底部 sheet 下子菜单改为叠加在父菜单上方，不再向右飞出屏幕 */
   :global(body.re-w600) .shelf-menu-submenu {
     min-width: 180px;
+    border-radius: 14px;
   }
 </style>

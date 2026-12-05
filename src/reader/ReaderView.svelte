@@ -2,6 +2,9 @@
   import { logSwallow } from "../core/safe.ts";
 import { getLogger } from "../core/logger.ts";
   import { t } from "../i18n/index";
+  // 2026-12-05 云端书库：书文件改走独立前缀，手机第一次开书时按需下载
+  import { makeCloudLoader } from "./cloud/book-sync.ts";
+  import { kernelCloud } from "./cloud/kernel-cloud.ts";
   /**
    * 阅读器 - 阅读面板（P0 + P1 打磨）
    * ---------------------------------------------------------------
@@ -1136,6 +1139,20 @@ import { getLogger } from "../core/logger.ts";
    * 这里会永久是 null → 设置页读到空配置（看着像「密钥没填」，实际翻译照常跑）。
    */
   let translateHostRef: any = (window as any)?.__rewordTranslateHost ?? null;
+  /**
+   * 云端书库「按需下载」（2026-12-05）。
+   *
+   * 手机第一次打开某本书时本机没有文件、书架里只有元数据，由 store 的回调
+   * 去云端取一次再交给开书流程。挂在这里而不是书架，是因为「正在下载」
+   * 这句进度文案属于开书流程（markStage / watchdog）。
+   */
+  onMount(() => {
+    store.setCloudLoader(
+      makeCloudLoader(store, async () => (await kernelCloud()) ?? null, (s2) => markStage(s2))
+    );
+    return () => store.setCloudLoader(null);
+  });
+
   onMount(() => {
     if (dictManagerRef && translateHostRef) return;
     let tries = 0;

@@ -5,12 +5,17 @@
  * 查询串、HEAD/GET/DELETE、302 跟随全部经 `forwardProxy` 原样透传；
  * Range 分片能拿到 206 且字节可拼接 —— 所以 32 MiB 单响应上限不构成文件上限。
  *
- * 只读：只用 List / Head / Get。PutObject 需要二进制 payload，而内核代理的
- * `payload` 字段是字符串（UTF-8 会改坏字节），要做成上传得先解决编码问题，
- * 且「从思源往云端写书」并不在用户的原始诉求里（诉求就是把文件移过去然后读）。
+ * ## 2026-12-04 起支持写入
+ * 原先这里写着"只读，因为 payload 是字符串会把二进制改坏"。那个判断是对的，
+ * 但漏了内核的 `payloadEncoding` 参数：传 `base64-std` 时内核先解码再作请求体。
+ * 实测 8/16/20 MB 往返 sha256 一致，24 MB 撞 `request body is too large`
+ * ⇒ 单次上限取 `MAX_UPLOAD_BYTES`(16 MB)，更大的走 multipart。
+ *
+ * 写入的三个 API：`putS3`（单片）、`putS3Multipart`（自动选路 + 进度 + 可取消）、
+ * `deleteS3`（幂等，404 当成功）。书库同步引擎只用 `putS3Multipart` 就够。
  */
 
-import { cloudFetch, pickHeader, CloudError } from "./cloud-http.ts";
+import { cloudFetch, pickHeader, CloudError, MAX_UPLOAD_BYTES } from "./cloud-http.ts";
 import { buildSignedRequest, EMPTY_PAYLOAD_SHA256 } from "./sigv4.ts";
 import { normalizeS3Prefix, type RemoteEntry, type S3Account } from "./cloud-types.ts";
 
@@ -171,4 +176,192 @@ export function makeS3HeaderFactory(acct: S3Account, relPath: string) {
     const signed = await s3Signed(acct, "GET", key);
     return { url: signed.url, headers: signed.headers };
   };
+}
+
+/* ============================================================
+ * 写入（2026-12-04 新增）
+ *
+ * 全部经内核 forwardProxy + `payloadEncoding: "base64-std"`。
+ * 单次上限 16 MB（实测得出），更大的自动走 multipart。
+ * ============================================================ */
+
+async function sha256HexOf(bytes: Uint8Array): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", bytes as unknown as BufferSource);
+  let out = "";
+  const view = new Uint8Array(buf);
+  for (let i = 0; i < view.length; i++) out += view[i].toString(16).padStart(2, "0");
+  return out;
+}
+
+export interface S3PutResult {
+  etag: string;
+  size: number;
+}
+
+/** 单片 PUT（调用方须保证 ≤ MAX_UPLOAD_BYTES）。ETag 去引号返回 */
+export async function putS3(
+  acct: S3Account,
+  relPath: string,
+  bytes: Uint8Array,
+  contentType = "application/octet-stream",
+  timeoutMs = 180000
+): Promise<S3PutResult> {
+  const key = s3ObjectKey(acct, relPath);
+  const hash = await sha256HexOf(bytes);
+  const signed = await s3Signed(acct, "PUT", key, undefined, hash);
+  const r = await cloudFetch({
+    url: signed.url,
+    method: "PUT",
+    headers: signed.headers,
+    payloadBytes: bytes,
+    contentType,
+    timeoutMs,
+  });
+  return { etag: pickHeader(r.headers, "etag").replace(/^"|"$/g, ""), size: bytes.length };
+}
+
+/** 删除对象。404 视为成功（幂等），否则重试逻辑由调用方负责 */
+export async function deleteS3(acct: S3Account, relPath: string): Promise<void> {
+  const key = s3ObjectKey(acct, relPath);
+  const signed = await s3Signed(acct, "DELETE", key);
+  try {
+    await cloudFetch({ url: signed.url, method: "DELETE", headers: signed.headers, timeoutMs: 60000 });
+  } catch (e) {
+    if (e instanceof CloudError && e.status === 404) return;
+    throw e;
+  }
+}
+
+/** 发起分片上传，返回 uploadId */
+export async function createMultipartS3(
+  acct: S3Account,
+  relPath: string,
+  contentType = "application/octet-stream"
+): Promise<string> {
+  const key = s3ObjectKey(acct, relPath);
+  const signed = await s3Signed(acct, "POST", key, { uploads: "" });
+  const r = await cloudFetch({
+    url: signed.url,
+    method: "POST",
+    headers: signed.headers,
+    contentType,
+    timeoutMs: 60000,
+  });
+  const uploadId = r.text.match(/<UploadId>([^<]+)<\/UploadId>/)?.[1];
+  if (!uploadId) {
+    throw new CloudError("发起分片上传失败：响应里没有 UploadId", 0, "no_upload_id", r.text.slice(0, 600));
+  }
+  return uploadId;
+}
+
+/** 上传一片。返回的 ETag **保留引号** —— complete 要求原值 */
+export async function uploadPartS3(
+  acct: S3Account,
+  relPath: string,
+  uploadId: string,
+  partNumber: number,
+  bytes: Uint8Array
+): Promise<string> {
+  const key = s3ObjectKey(acct, relPath);
+  const hash = await sha256HexOf(bytes);
+  const signed = await s3Signed(acct, "PUT", key, { partNumber: String(partNumber), uploadId }, hash);
+  const r = await cloudFetch({
+    url: signed.url,
+    method: "PUT",
+    headers: signed.headers,
+    payloadBytes: bytes,
+    timeoutMs: 300000,
+  });
+  const etag = pickHeader(r.headers, "etag");
+  if (!etag) throw new CloudError(`分片 ${partNumber} 没有返回 ETag`, 0, "no_etag");
+  return etag;
+}
+
+/** 合并分片。注意 S3 的怪癖：可能 200 但 body 是 <Error> */
+export async function completeMultipartS3(
+  acct: S3Account,
+  relPath: string,
+  uploadId: string,
+  parts: { partNumber: number; etag: string }[]
+): Promise<void> {
+  const key = s3ObjectKey(acct, relPath);
+  const xml =
+    "<CompleteMultipartUpload>" +
+    parts.map((p) => `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>${p.etag}</ETag></Part>`).join("") +
+    "</CompleteMultipartUpload>";
+  const hash = await sha256HexOf(new TextEncoder().encode(xml));
+  const signed = await s3Signed(acct, "POST", key, { uploadId }, hash);
+  const r = await cloudFetch({
+    url: signed.url,
+    method: "POST",
+    headers: signed.headers,
+    payload: xml,
+    contentType: "application/xml",
+    timeoutMs: 180000,
+  });
+  if (/<Error[\s>]/i.test(r.text)) {
+    throw new CloudError("合并分片失败", 0, "complete_error", r.text.slice(0, 800));
+  }
+}
+
+/** 放弃分片上传（失败/取消时清理，避免桶里留垃圾分片） */
+export async function abortMultipartS3(acct: S3Account, relPath: string, uploadId: string): Promise<void> {
+  const key = s3ObjectKey(acct, relPath);
+  const signed = await s3Signed(acct, "DELETE", key, { uploadId });
+  await cloudFetch({ url: signed.url, method: "DELETE", headers: signed.headers, timeoutMs: 60000 });
+}
+
+export interface UploadProgress {
+  loaded: number;
+  total: number;
+  part: number;
+  parts: number;
+}
+
+export interface UploadOptions {
+  contentType?: string;
+  partSize?: number;
+  onProgress?: (p: UploadProgress) => void;
+  shouldAbort?: () => boolean;
+}
+
+/**
+ * 高层上传：≤16 MB 单片，更大自动 multipart。
+ * 取消/失败都会 abort 掉未完成的分片上传，不在桶里留垃圾。
+ */
+export async function putS3Multipart(
+  acct: S3Account,
+  relPath: string,
+  bytes: Uint8Array,
+  opts: UploadOptions = {}
+): Promise<S3PutResult> {
+  const total = bytes.length;
+  const contentType = opts.contentType || "application/octet-stream";
+
+  if (total <= MAX_UPLOAD_BYTES) {
+    const r = await putS3(acct, relPath, bytes, contentType);
+    opts.onProgress?.({ loaded: total, total, part: 1, parts: 1 });
+    return r;
+  }
+
+  const partSize = Math.min(opts.partSize ?? MAX_UPLOAD_BYTES, MAX_UPLOAD_BYTES);
+  const parts = Math.ceil(total / partSize);
+  const uploadId = await createMultipartS3(acct, relPath, contentType);
+  const done: { partNumber: number; etag: string }[] = [];
+
+  try {
+    for (let i = 0; i < parts; i++) {
+      if (opts.shouldAbort?.()) throw new CloudError("上传已取消", 0, "aborted");
+      const from = i * partSize;
+      const chunk = bytes.subarray(from, Math.min(from + partSize, total));
+      const etag = await uploadPartS3(acct, relPath, uploadId, i + 1, chunk);
+      done.push({ partNumber: i + 1, etag });
+      opts.onProgress?.({ loaded: Math.min(from + partSize, total), total, part: i + 1, parts });
+    }
+    await completeMultipartS3(acct, relPath, uploadId, done);
+    return { etag: "", size: total };
+  } catch (e) {
+    await abortMultipartS3(acct, relPath, uploadId).catch(() => {});
+    throw e;
+  }
 }

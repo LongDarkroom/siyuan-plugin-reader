@@ -21,11 +21,39 @@ import { forwardProxyRaw } from "../../siyuan/api";
 /** 内核单次响应的字节上限，超过直接 code=10 */
 export const MAX_RESPONSE_BYTES = 33554432;
 
+/**
+ * 单次**上传**的安全上限。
+ *
+ * 2026-12-04 实测（七牛 S3 + 思源 3.8.12）：
+ *  - 8 / 16 / 20 MB 原始字节 → PUT 成功且 sha256 往返一致；
+ *  - 24 MB → 内核 `request body is too large`（payload 经 base64 膨胀 1.33x ≈ 32 MB，撞 JSON 请求体上限）；
+ *  - 20 MB ≈ base64 27.96 MB，已接近上限，取 16 MB 留出头部与 JSON 转义余量。
+ *
+ * 超过这个值的文件必须走 multipart 分片（见 `s3-client.ts` 的 `putS3Multipart`）。
+ */
+export const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
+
+/** 分块转 base64：一次性 `String.fromCharCode(...bytes)` 在 8 MB 时会爆栈 */
+export function bytesToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let out = "";
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    out += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(out);
+}
+
 export interface CloudFetchOptions {
   url: string;
   method?: string;
   headers?: Record<string, string>;
   payload?: string;
+  /**
+   * 二进制请求体。给了它就会自动 base64 + 声明 `payloadEncoding: "base64-std"`，
+   * 由内核解码成 []byte 再发 —— 这是上传文件的唯一正确姿势（见 `forwardProxyRaw` 注释）。
+   * 超过 `MAX_UPLOAD_BYTES` 直接抛错，不做静默截断。
+   */
+  payloadBytes?: Uint8Array;
   contentType?: string;
   /** 二进制必须用 base64：text 编码会把字节改坏（实测不还原） */
   binary?: boolean;
@@ -82,11 +110,26 @@ export function pickHeader(h: Record<string, string>, name: string): string {
 }
 
 export async function cloudFetch(o: CloudFetchOptions): Promise<CloudFetchResult> {
+  let payload = o.payload || "";
+  let payloadEncoding: "base64-std" | undefined;
+  if (o.payloadBytes) {
+    if (o.payloadBytes.length > MAX_UPLOAD_BYTES) {
+      throw new CloudError(
+        `单次上传上限 ${Math.round(MAX_UPLOAD_BYTES / 1048576)} MB，这个文件 ${(o.payloadBytes.length / 1048576).toFixed(1)} MB，需要分片上传`,
+        0,
+        "payload_too_large"
+      );
+    }
+    payload = bytesToBase64(o.payloadBytes);
+    payloadEncoding = "base64-std";
+  }
+
   const r = await forwardProxyRaw({
     url: o.url,
     method: (o.method || "GET").toUpperCase(),
     headers: o.headers || {},
-    payload: o.payload || "",
+    payload,
+    payloadEncoding,
     contentType: o.contentType || "application/octet-stream",
     responseEncoding: o.binary ? "base64" : "text",
     timeout: o.timeoutMs ?? 120000,
@@ -100,6 +143,14 @@ export async function cloudFetch(o: CloudFetchOptions): Promise<CloudFetchResult
         `文件超过思源内核单次响应上限（${Math.round(MAX_RESPONSE_BYTES / 1048576)} MB），且该服务不支持分片下载`,
         0,
         "kernel_too_large",
+        msg
+      );
+    }
+    if (/request body.*too large/i.test(msg)) {
+      throw new CloudError(
+        `单次上传超过思源内核限制（约 20 MB），需要分片上传`,
+        0,
+        "kernel_payload_too_large",
         msg
       );
     }
@@ -136,7 +187,12 @@ export async function cloudFetch(o: CloudFetchOptions): Promise<CloudFetchResult
     } else if (r.status === 404) {
       hint = "路径不存在：请检查服务器地址、书库目录或桶名";
     } else if (r.status === 409) {
-      hint = "区域不匹配：endpoint 与 bucket 所在 region 不一致";
+      // 409 有两条完全不同的语义，不能一句"区域不匹配"打发：
+      // S3 的区域错配带 AuthorizationHeaderMalformed / IncorrectEndpoint 码，
+      // WebDAV 的 409 则是「父目录不存在」（MKCOL 到 a/b 而 a 没建）。
+      hint = /Region|AuthorizationHeaderMalformed|IncorrectEndpoint/i.test(code)
+        ? "区域不匹配：endpoint 与 bucket 所在 region 不一致"
+        : "请求冲突（409）：常见原因是父目录不存在，或同名资源正被占用";
     }
     const human = hint ? (server ? `${hint}（${server}）` : hint) : server || `HTTP ${r.status}`;
     throw new CloudError(human, r.status, code, (result.text || "").slice(0, 2000));

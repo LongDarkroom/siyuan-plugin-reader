@@ -8,9 +8,12 @@ import { isValidBookMeta, isValidBookGroup } from "./library/library-types.ts";
  * - 书籍文件本体存 /data/public/<name>/books/（思源静态资源目录）。
  *   为什么不放 /data/plugins/<name>/：商店更新整目录替换，书每更新一次丢一次。
  *   为什么不放 /data/storage/petal/<name>/：思源 v3.1.8 起「写 petal → 广播
- *   该插件重载」（内核 push_reload.go），且 petal 参与云端同步，几百 MB 书库
- *   会把同步打爆。public 既不触发重载、也不进同步，还能用 /public/… 直接 GET（支持 Range）。
- *   代价：public 不随思源同步，换设备/新工作空间只剩索引 —— 由 refreshMissing
+ *   该插件重载」（内核 push_reload.go），且 petal 与 public 一样都在同步范围内。
+ *   public 不触发重载，还能用 /public/… 直接 GET（支持 Range）。
+ *   2026-12-04 实测更正：**public 会进思源同步**（repo/file-state 里 67 个文件
+ *   438 MB 全在索引内，S3 端也有对应 index），所以书能跨设备，但体积会拖慢或卡住
+ *   整条同步链 —— 需要时用 data/.siyuan/syncignore 把可重建目录排除（见 README 同步节）。
+ *   同步没覆盖到的情况（未装同步 / 被 ignore）：换设备只剩索引 —— 由 refreshMissing
  *   标「已丢失」并在书卡上提示重新导入，记录与进度都还在。
  *   旧路径（插件目录、petal）的书在首次加载时后台迁移过来。
  */
@@ -50,6 +53,16 @@ export type {
 } from "./library/library-types.ts";
 const BOOKS_DIR = (pluginName: string) =>
   `/data/public/${pluginName}/books`;
+/**
+ * 「仅本地」书库（2026-12-05）：与 books/ 并列。
+ *
+ * 为什么要另一个目录而不是一个开关：思源同步是**整目录**粒度，插件没法对
+ * 单本书说「别传」。把文件搬出 books/ 才是唯一能让某本书不进入同步的办法，
+ * 再由 `sync-status.ts` 往 `.siyuan/syncignore` 补一行，把整个 books-local 排除。
+ * 阅读侧不受影响：打开书走 `getFileBlob(meta.path)`，路径换了照样能读。
+ */
+const LOCAL_BOOKS_DIR = (pluginName: string) =>
+  `/data/public/${pluginName}/books-local`;
 /**
  * 历史存放位置（仅用于一次性迁移，按新→旧顺序）：
  * 1. petal —— 0.11.4/0.11.5 的落点，写盘会触发插件重载；
@@ -109,7 +122,32 @@ export class BookshelfStore {
   /** 探测期间发生导入/删除/读成功时递增，旧探测结果作废 */
   private presenceEpoch = 0;
 
+  /**
+   * 2026-12-05 云端书库：本机没有这本书时，允许外部注入一个「按需下载」实现。
+   *
+   * 为什么用注入而不是直接 import：`cloud/book-channel.ts` 需要 store 才能
+   * 写回 meta.path，store 若反过来 import 它就是循环依赖。这里只留一个钩子，
+   * 由 ReaderView 在启动时接上（它两边都认识）。
+   */
+  private cloudLoader: ((id: string) => Promise<Blob | null>) | null = null;
+  /** 正在下载的 id，防止连点两次打开触发两份下载 */
+  private cloudLoading = new Map<string, Promise<Blob | null>>();
+
+  setCloudLoader(fn: ((id: string) => Promise<Blob | null>) | null): void {
+    this.cloudLoader = fn;
+  }
+
   constructor(private plugin: any) {}
+
+  /** 「仅本地」目录（书不参与思源同步），供同步面板判定存放位置 */
+  get localBooksDir(): string {
+    return LOCAL_BOOKS_DIR(this.plugin.name);
+  }
+
+  /** 这本书是否被刻意放在「仅本地」目录 */
+  isLocalOnly(meta: BookMeta): boolean {
+    return !!meta.path && meta.path.startsWith(`${this.localBooksDir}/`);
+  }
 
   /** 实现 Svelte store 契约：返回退订函数 */
   subscribe(run: (value: BookMeta[]) => void, invalidate?: (value?: BookMeta[]) => void): () => void {
@@ -931,7 +969,11 @@ export class BookshelfStore {
       this.fileCache.set(id, cached);
       return cached;
     }
-    const blob = meta.src ? await loadRefBlob(meta.src.uri, meta.src.kind) : await getFileBlob(meta.path);
+    let blob = meta.src ? await loadRefBlob(meta.src.uri, meta.src.kind) : await getFileBlob(meta.path);
+    // 本机没有文件、但云端有（手机首次打开常态）：按需下载后再读
+    if (!blob && !meta.src && this.cloudLoader) {
+      blob = await this.loadFromCloud(id);
+    }
     if (blob) {
       this.setMissing(id, false);
       this.rememberFile(id, blob);
@@ -940,6 +982,44 @@ export class BookshelfStore {
       this.setMissing(id, true);
     }
     return blob;
+  }
+
+  /**
+   * 走云端通道取一次文件。失败不抛（返回 null），由调用方按「文件丢失」处理 ——
+   * 开书流程本来就有 watchdog，这里再抛一层错只会把提示淹没在两处文案里。
+   */
+  private async loadFromCloud(id: string): Promise<Blob | null> {
+    const inflight = this.cloudLoading.get(id);
+    if (inflight) return inflight;
+    const task = (async () => {
+      try {
+        const got = await this.cloudLoader!(id);
+        if (got) this.presenceEpoch++;
+        return got || null;
+      } catch {
+        return null;
+      } finally {
+        this.cloudLoading.delete(id);
+      }
+    })();
+    this.cloudLoading.set(id, task);
+    return task;
+  }
+
+  /**
+   * 把刚下载/刚导入的本地文件登记到书架（`setBookStorage` 要求源文件已存在，
+   * 手机端没有源文件，只能走这个直接改路径的入口）。
+   */
+  async attachLocalCopy(id: string, path: string): Promise<boolean> {
+    await this.load();
+    const meta = this.get(id);
+    if (!meta) return false;
+    meta.path = path;
+    this.setMissing(id, false);
+    this.dirCache.clear();
+    await this.save();
+    this._store.set([...this.books]);
+    return true;
   }
 
   /** 把刚读到的书籍文件放进缓存（超预算则跳过或淘汰最旧的） */
@@ -1020,6 +1100,64 @@ export class BookshelfStore {
       await this.save();
       this._store.set([...this.books]);
     }
+  }
+
+  /**
+   * 把书籍文件在 `books/`（参与同步）与 `books-local/`（仅本地）之间搬移。
+   *
+   * 只搬**书文件本体**，封面留在 `books/covers/`：封面每个几十 KB，总量以
+   * 百 KB 计，跟着同步走反而让「仅本地」的书在手机上仍有封面可认，符合预期。
+   *
+   * 搬移用 `renameFile`（同一个 data 卷，秒完成、不占内存）；失败才退化成
+   * 读 Blob + 写 + 删，与 `importBook` 落盘同一条思路。索引在搬成功后立刻
+   * 落盘 —— 中途崩溃最多留下一份「文件在 A、索引指 B」的残局，此时
+   * `refreshMissing` 会把这本书标成已丢失，用户重新导入即可，进度不丢。
+   */
+  async setBookStorage(
+    id: string,
+    scope: "cloud" | "local"
+  ): Promise<{ ok: boolean; path?: string; message?: string }> {
+    await this.load();
+    const meta = this.get(id);
+    if (!meta) return { ok: false, message: "书架里没有这本书" };
+    if (meta.src || !meta.path) {
+      return { ok: false, message: "引用式书源没有书库副本，无法在同步与仅本地之间移动" };
+    }
+    const targetDir = scope === "cloud" ? BOOKS_DIR(this.plugin.name) : LOCAL_BOOKS_DIR(this.plugin.name);
+    if (meta.path.startsWith(`${targetDir}/`)) return { ok: true, path: meta.path };
+
+    const file = meta.path.slice(meta.path.lastIndexOf("/") + 1);
+    const newPath = `${targetDir}/${file}`;
+    try {
+      await putFile(targetDir, true, null);
+    } catch (__swallowErr) {
+      logSwallow(__swallowErr, "bookshelf-store.ts · setBookStorage mkdir", "debug");
+    }
+
+    let moved = false;
+    try {
+      moved = await renameFile(meta.path, newPath);
+    } catch (__swallowErr) {
+      logSwallow(__swallowErr, "bookshelf-store.ts · setBookStorage rename", "debug");
+    }
+    if (!moved) {
+      const blob = await getFileBlob(meta.path);
+      if (!blob) return { ok: false, message: "读不到书籍文件（可能已被移走或删除）" };
+      const wrote = await putFile(newPath, false, blob);
+      if (!wrote) return { ok: false, message: "写入失败，请检查工作空间是否有写权限" };
+      try {
+        await removeFile(meta.path);
+      } catch (__swallowErr) {
+        logSwallow(__swallowErr, "bookshelf-store.ts · setBookStorage cleanup", "warn");
+      }
+    }
+
+    meta.path = newPath;
+    this.setMissing(id, false);
+    this.dirCache.clear();
+    await this.save();
+    this._store.set([...this.books]);
+    return { ok: true, path: newPath };
   }
 
   /**
