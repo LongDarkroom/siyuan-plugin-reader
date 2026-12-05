@@ -2310,7 +2310,7 @@
               <div
                 class="book-card"
                 class:selected={selectedIds.includes(book.id)}
-                class:missing={missingIds.has(book.id)}
+                class:missing={missingIds.has(book.id) && !isMobile()}
                 style="--i:{bi < 18 ? bi : 18}"
                 draggable={!touchUI}
                 on:dragstart={(e) => onBookDragStart(e, book.id)}
@@ -2332,7 +2332,11 @@
                     {/if}
                   </button>
                   {#if missingIds.has(book.id)}
-                    <span class="book-missing-badge" title={t("文件已丢失，点此重新导入")}>{t("文件丢失")}</span>
+                    <span
+                      class="book-missing-badge"
+                      class:cloud={isMobile()}
+                      title={isMobile() ? t("本机没有文件，点开会自动从云端下载") : t("文件已丢失，点此重新导入")}
+                    >{isMobile() ? t("未下载") : t("文件丢失")}</span>
                   {/if}
                   {#if selectMode}
                     <button
@@ -2482,7 +2486,11 @@
                     <div class="row-title-row">
                       <span class="row-title" title={book.title}>{book.title}</span>
                       {#if missingIds.has(book.id)}
-                        <span class="row-missing-chip" title={t("文件已丢失，点此重新导入")}>{t("文件丢失")}</span>
+                        <span
+                          class="row-missing-chip"
+                          class:cloud={isMobile()}
+                          title={isMobile() ? t("本机没有文件，点开会自动从云端下载") : t("文件已丢失，点此重新导入")}
+                        >{isMobile() ? t("未下载") : t("文件丢失")}</span>
                       {/if}
                       <button
                         class="row-status-chip"
@@ -3890,6 +3898,15 @@
     color: #fff;
     background: var(--b3-theme-error, #d23f31);
     cursor: default;
+  }
+
+  /* 2026-12-05 手机端：本机没文件是常态（书在 books/ 云端通道里，点开自动下载）。
+     再挂红底「文件丢失」+ 封面灰化，会把「还没下载」误报成「出事了」。
+     手机上改成中性的蓝底「未下载」，封面也保持原样。 */
+  .book-missing-badge.cloud,
+  .row-missing-chip.cloud {
+    color: var(--b3-theme-primary, #3370ff);
+    background: color-mix(in srgb, var(--b3-theme-primary, #3370ff) 14%, transparent);
   }
 
   /* ---- 网格卡片色点(左下) ---- */

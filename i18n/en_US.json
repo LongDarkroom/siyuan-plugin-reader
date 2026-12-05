@@ -2108,6 +2108,8 @@
   "跳过已缓存": "Skip cached",
   "跳过重复 {n} 本": "Skipped {n} duplicates",
   "文件丢失": "File missing",
+  "未下载": "Not downloaded",
+  "本机没有文件，点开会自动从云端下载": "No local copy - open to download from cloud",
   "文件已丢失，点此重新导入": "File missing — click to re-import",
   "书籍文件已丢失，选择原文件重新导入即可恢复阅读进度": "The book file is missing. Re-import the original file to restore your reading progress.",
   "输入": "Input",

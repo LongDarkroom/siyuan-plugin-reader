@@ -95,8 +95,9 @@
    * 手机档底部 sheet（2026-12-05 M2 双档，方案见 2026-12-05/mobile-sync-ui-demo.html）
    * ------------------------------------------------------------------
    * 默认停在 62%，让上面的书架顶栏仍露一眼（用户知道自己在哪）；抓手上拖到满档看全表，
-   * 拖过 45% 松手即关闭。起手势只认顶部那根条 —— 从列表起拖会和纵向滚动抢手势，
-   * 真机上表现为「想翻列表结果面板被拽走」。
+   * 拖过 45% 松手即关闭。起手势只认顶部抓手带和顶栏空白 —— 从列表起拖会和纵向滚动抢手势，
+   * 真机上表现为「想翻列表结果面板被拽走」。顶栏带阈值（位移 8px 才算拖），
+   * 按钮命中区不参与，点「同步进度/刷新状态/关闭」不会被误读成拖拽。
    *
    * 高度走 `height` 而不是 `transform`：sheet 底边钉在屏底，位移会把内容底部推出屏幕，
    * 而列表要看得见的是「上面露出多少」，只有改高度才对。
@@ -107,6 +108,13 @@
   /** 拖拽中的实时高度（px）；0 表示没在拖，高度交回 CSS 档位 */
   let sheetPx = 0;
   let sheetDrag: { y: number; h: number } | null = null;
+  /**
+   * 顶栏起手时的「待确认拖拽」。顶栏同时是标题和按钮的地盘，pointerdown 立刻接管
+   * 就会「点一下标题 sheet 跟着动」⇒ 先记起点，位移过阈值（SHEET_DRAG_SLOP）才真拖。
+   */
+  let sheetPending: { y: number; h: number } | null = null;
+  /** 顶栏起拖阈值（px）：小于这个位移当作点击，不进入拖拽 */
+  const SHEET_DRAG_SLOP = 8;
   let panelEl: HTMLDivElement | null = null;
   $: sheetFull = !sheetHalf;
 
@@ -114,22 +122,44 @@
     return Math.max(280, (typeof window === "undefined" ? 640 : window.innerHeight) - 6);
   }
 
-  function gripDown(e: PointerEvent): void {
-    if (!panelEl) return;
-    sheetDrag = { y: e.clientY, h: panelEl.getBoundingClientRect().height };
+  /** 以当前实测高度起手，把「CSS 档位高度」变成可逐帧改的像素值 */
+  function beginDrag(y: number): boolean {
+    if (!panelEl) return false;
+    sheetDrag = { y, h: panelEl.getBoundingClientRect().height };
     sheetPx = Math.round(sheetDrag.h);
+    return true;
+  }
+
+  function gripDown(e: PointerEvent): void {
+    // 抓手是专职控件：按下即拖，不需要阈值
+    if (!beginDrag(e.clientY)) return;
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
     e.preventDefault();
   }
 
+  /** 顶栏空白/标题也能拖（手机拇指够抓手要抬手），但按钮一律让位 */
+  function headDown(e: PointerEvent): void {
+    if (!isPhone) return;
+    if ((e.target as HTMLElement | null)?.closest("button")) return;
+    if (!panelEl) return;
+    sheetPending = { y: e.clientY, h: panelEl.getBoundingClientRect().height };
+  }
+
   function gripMove(e: PointerEvent): void {
-    if (!sheetDrag) return;
+    if (!sheetDrag) {
+      if (!sheetPending) return;
+      if (Math.abs(e.clientY - sheetPending.y) < SHEET_DRAG_SLOP) return;
+      sheetDrag = sheetPending;
+      sheetPending = null;
+      sheetPx = Math.round(sheetDrag.h);
+    }
     const full = sheetFullPx();
     const h = sheetDrag.h + (sheetDrag.y - e.clientY);
     sheetPx = Math.round(Math.max(full * 0.3, Math.min(full, h)));
   }
 
   function gripEnd(): void {
+    sheetPending = null;
     if (!sheetDrag) return;
     sheetDrag = null;
     const full = sheetFullPx();
@@ -538,10 +568,13 @@
     aria-label={t("同步")}
   >
     {#if isPhone}
-      <!-- M2 抓手：唯一的拖拽起点。role 不提层，纯装饰性交互控件 -->
-      <div class="sheet-grip" on:pointerdown={gripDown}></div>
+      <!-- M2 抓手：整条带都是命中区（药丸只是视觉），30px 高才够拇指按 ——
+           早先按 36×5 的药丸本体命中，真机表现为「有时能拖有时不能」。 -->
+      <div class="sheet-grip" on:pointerdown={gripDown} aria-hidden="true">
+        <span class="sheet-grip-pill"></span>
+      </div>
     {/if}
-    <header class="panel-header">
+    <header class="panel-header" on:pointerdown={headDown}>
       <div class="panel-head-main">
         <h2 class="panel-title">{t("同步")}</h2>
       </div>
@@ -1410,20 +1443,33 @@
     }
   }
   .sheet-grip {
-    width: 36px;
-    height: 5px;
+    align-self: stretch;
     flex: none;
-    margin: 8px auto 0;
-    border-radius: 3px;
-    background: var(--rwd-line, rgba(0, 0, 0, 0.16));
+    box-sizing: border-box; /* 不写这行 padding 会加在 height 外面，顶栏被多顶 8px */
+    /* 命中带 26px（拇指能稳按），药丸仍画在原来的 8px 处 ⇒ 顶栏只往下挪 5px */
+    height: 26px;
+    margin-bottom: -8px; /* 抵掉面板 gap(10px)，别把这条带算成两块空间 */
+    padding-top: 8px;
+    display: flex;
+    justify-content: center;
     /* 不写这行，起拖会被浏览器判成纵向滚动，等于抓手没绑上 */
     touch-action: none;
     cursor: grab;
+  }
+  .sheet-grip-pill {
+    width: 36px;
+    height: 5px;
+    border-radius: 3px;
+    background: var(--rwd-line, rgba(0, 0, 0, 0.16));
   }
 
   /* ---- T2：主动作上移到顶栏，状态压成一行 ---- */
   :global(body.re-w600) .panel-header {
     gap: 8px;
+    /* 顶栏是第二拖拽区：不关掉滚动/选区，手指从标题起拖会被判成「划选文字」，
+       拖拽永远接不上（headDown 里已排除按钮，点按钮不受影响） */
+    touch-action: none;
+    user-select: none;
   }
   :global(body.re-w600) .panel-title {
     overflow: hidden;
