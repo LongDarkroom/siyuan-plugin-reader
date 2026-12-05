@@ -6230,7 +6230,17 @@ import { getLogger } from "../core/logger.ts";
     relayoutAnchorHold = null;
   }
 
+  /**
+   * 最近一次「重排真正执行」的时刻（不是发起防抖的时刻，否则 200ms 窗口对不上 relocate）。
+   * onRelocate 用它把「重排带来的 relocate」和「用户翻页带来的 relocate」分开，见该函数注释。
+   */
+  let lastRelayoutAtMs = -1e9;
+
   function scheduleReaderRelayout() {
+    // 尺寸变化即记录：键盘压小布局视口时，foliate 自己的 ResizeObserver
+    // （vendor/foliate-js/paginator.js:1536 observe(#container)）会在 200ms 防抖之前
+    // 就 render→同步滚动→发 relocate，只记定时器那一刻会漏掉这一批。
+    lastRelayoutAtMs = performance.now();
     // 手势起始：抓取当前 CFI（仅抓一次，避免 foliate 重排期间的 relocate 污染）
     // 2026-11-20：改用 visibleCfiNow() —— lastLocation 要等翻页动画（300ms）跑完
     // 才更新，翻页后立刻进出沉浸会抓到上一页，回锚就把读者带回上一页。
@@ -12284,7 +12294,15 @@ import { getLogger } from "../core/logger.ts";
     // 2026-11-06：卡内改成 Protyle（内层是 contenteditable 的 div），
     // 旧判据查的是 textarea 的类名，换成「焦点是否落在批注卡里」才继续成立。
     const typingInNote = !!(document.activeElement as HTMLElement | null)?.closest?.(".reader-note-editor");
-    if (siyuanShiftMode || (scrollDt > 800 && typingInNote)) {
+    // 2026-12-05 移动端补判（真机现象：点「批注」→ 碰编辑框 → 键盘弹出 ≈0.2s 后卡片自己没了）。
+    // 链路：软键盘压小布局视口 → iframe 变矮 → paginator 自己的 ResizeObserver → render()
+    //      → 同步滚动 → relocate。重排里那次同步滚动把 lastContentScrollMs 刷新了，
+    //      旧判据（scrollDt > 800 视为「没真滚动」）当场失效 ⇒ 卡片被判成「用户翻页了」。
+    // 保留它的代价是零：键盘弹起时卡片已是贴底 sheet（noteCardSheet = kbOpen），坐标不吃选区；
+    // 而 create 态一收就把刚打的笔记丢了（flushNoteEditBeforeClose 只处理已有批注的 preview 态）。
+    // 900ms 窗口是留给「键盘收起」那一侧：那时 kbOpen 已变 false，但重排同样会再来一次 relocate。
+    const kbRelayout = isMobile() && noteEditor.visible && (kbOpen || performance.now() - lastRelayoutAtMs < 900);
+    if (siyuanShiftMode || kbRelayout || (scrollDt > 800 && typingInNote)) {
       if (annotationsDirty) {
         redrawBookAnnotations();
         if (annStore && bookId && view) annotationsDirty = false;
