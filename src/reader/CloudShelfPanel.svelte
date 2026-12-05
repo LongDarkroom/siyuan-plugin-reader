@@ -267,7 +267,7 @@
     if (!acct) {
       remote = null;
       legacyIndex = await readSyncIndex();
-      statusError = t("思源同步不是 S3 / 对象存储，暂时只能按思源同步记录判断（书仍在 books/ 目录）");
+      statusError = t("思源同步不是 S3 / 对象存储，书文件通道暂不可用；书仍由思源同步负责");
       return;
     }
     legacyIndex = null;
@@ -304,7 +304,11 @@
     doneText: (n: number) => string
   ): Promise<void> {
     const a = acct;
-    if (!a || syncing || !ids.length) return;
+    if (!a) {
+      error = t("当前思源同步不是 S3 / 对象存储，书文件通道不可用。请到「设置 → 同步」改用 S3 并填好桶与密钥；不改配置也能照常用思源同步传书。");
+      return;
+    }
+    if (syncing || !ids.length) return;
     error = "";
     notice = "";
     syncing = true;
@@ -408,7 +412,11 @@
   /** 把书架上所有「本机有、云端没有」的书一次性传上去 */
   async function migrateAllBooks(): Promise<void> {
     const a = acct;
-    if (!a || syncing) return;
+    if (!a) {
+      error = t("当前思源同步不是 S3 / 对象存储，书文件通道不可用。请到「设置 → 同步」改用 S3 并填好桶与密钥；不改配置也能照常用思源同步传书。");
+      return;
+    }
+    if (syncing) return;
     const pending = rows.filter((r) => r.state === "pending");
     if (!pending.length) {
       notice = t("所有书都已经在云端了");

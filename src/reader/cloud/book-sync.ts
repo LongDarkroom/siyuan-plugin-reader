@@ -26,6 +26,7 @@ import {
   type TransferProgress,
 } from "./book-channel.ts";
 import { deleteCloud } from "./cloud-shelf.ts";
+import { ensureIgnoreRule } from "./sync-status.ts";
 
 export interface TransferResult {
   ok: boolean;
@@ -49,6 +50,23 @@ async function parkLocally(store: BookshelfStore, id: string): Promise<TransferR
   const meta = store.get(id);
   if (!meta) return { ok: false, message: "书架里没有这本书" };
   if (!meta.path || meta.src) return { ok: false, message: "引用式书源没有本地文件" };
+
+  // 新装 / 从旧版升级的用户，syncignore 里还没有 books-local 这一行。
+  // 不补的话书搬到仅本地目录后思源照样会传一份密文 —— 插件明文 + 思源密文
+  // 两条通道各传一遍，正是这次搬运要消灭的问题。写不进去就宁可不上传：
+  // 让用户在面板上看到明确原因，而不是静默制造双份流量。
+  const m = /\/data\/public\/([^/]+)\//.exec(`${store.localBooksDir}/`);
+  const pluginName = m ? m[1] : "";
+  if (pluginName) {
+    const ignored = await ensureIgnoreRule(pluginName);
+    if (ignored === "failed") {
+      return {
+        ok: false,
+        message: `无法写入同步排除规则，书仍会参与思源同步。请在 data/.siyuan/syncignore 手动加一行：public/${pluginName}/books-local/**`,
+      };
+    }
+  }
+
   if (meta.path.startsWith(`${store.localBooksDir}/`)) return { ok: true };
   const r = await store.setBookStorage(id, "local");
   if (!r.ok) return { ok: false, message: r.message || "移动到仅本地目录失败" };
