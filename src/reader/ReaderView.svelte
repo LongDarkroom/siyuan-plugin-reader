@@ -144,6 +144,13 @@ import { getLogger } from "../core/logger.ts";
   // 2026-10-24 统一翻页入口：逻辑方向（滚轮用）/ 物理方向（方向键用）单一真源，
   // 避免 RTL 书里各处方向判断分叉。详见 page-turn.ts 头注释。
   import { turnPage } from "./page-turn.ts";
+  // 2026-12-07 连续滚动：滚动条显隐（注入 paginator shadow root）+ 滚轮转发。
+  // #container 不在 setStyles() 的作用域内，详见 scrolled-scroll.ts 头注释。
+  import {
+    attachScrolledLiveIndicator,
+    ensureScrolledScrollbarStyle,
+    scrollContainerByWheel,
+  } from "./scrolled-scroll.ts";
   // 2026-10-24 跨页选区续接：可见区求交（工具栏/手柄锚点）+ 页边带判定（拖手柄自动翻页）。
   import { visibleRect, visibleRects, inPageMarginBand, type Rect4 } from "./sel-continuation.ts";
   // 2026-10-25 角落自动翻页（Readest useAutoPageTurn 复刻）：椭圆角检测 + 驻留状态机。
@@ -3277,6 +3284,8 @@ import { getLogger } from "../core/logger.ts";
     }
     // 2026-10-24：滚轮翻页只在分页模式挂监听 ⇒ 模式切换后要重新同步。
     syncWheelTurnMount();
+    // 2026-12-07：连续滚动的滚动条 / 滚轮转发同样按 flow 挂卸。
+    syncScrolledScroll();
   }
 
   /**
@@ -4531,6 +4540,9 @@ import { getLogger } from "../core/logger.ts";
       attachTimer2 = setTimeout(attachAllContentDocs, 1200);
       // 2026-10-24：滚轮翻页监听（分页模式才挂；连续滚动模式保持原生滚动的合成器优化）
       syncWheelTurnMount();
+      // 2026-12-07：连续滚动模式要反过来 —— 原生收不到滚轮，必须转发；
+      // 顺带注入滚动条样式（#container 的 shadow 在 renderer 建好后才有）。
+      syncScrolledScroll();
       // 2026-09-01 修复：开书时主动拉一次「本书摘录」数据,这样首点抽屉就有内容
       // 之前完全依赖「删除时刷新」,导致新建/编辑的标注永远不进列表
       refreshAnnotsList();
@@ -7463,6 +7475,141 @@ import { getLogger } from "../core/logger.ts";
     }
   }
 
+  /* ------------------------------------------------------------------ *
+   * 连续滚动（flow="scrolled"）：滚动条 + 滚轮转发（2026-12-07）
+   * ------------------------------------------------------------------ *
+   * ## 滚轮为什么需要「转发」
+   * 正文跑在 iframe 里，滚动容器却是父文档 shadow 里的 `#container`
+   * （paginator.js:1472）。**wheel 事件不跨 iframe 边界** —— 指针压在 iframe
+   * 上时事件被它自己吃掉（它没内容可滚），`#container` 永远收不到。
+   * 于是连续滚动模式下「鼠标滚轮完全失效」，而键盘 ↑↓ 正常（事件不进 iframe）。
+   *
+   * 实测验证过三条线索：
+   *   ① 正文 iframe 确实收到了 wheel（`defaultPrevented === false`），但 `#container`
+   *      的 scrollTop 一动不动；
+   *   ② 把 iframe 临时设 `pointer-events:none`，滚轮立刻恢复 —— 根因确认；
+   *   ③ 键盘每次 +752（正好一屏），说明容器本身没问题。
+   *
+   * ⚠️ 不能用 `pointer-events:none` 修：那会连带废掉划词、批注、链接点击。
+   *    正确做法是在内容文档上拦 wheel、自己把增量喂给容器。
+   * ⚠️ 与分页模式的「滚轮翻页」**互斥**：那套只在 paginated 挂（wheelTurnEnabled），
+   *    这里只在 scrolled 挂，两套不会同时消费一次滚动。
+   */
+
+  /** 已挂「连续滚动滚轮转发」的内容文档 */
+  const scrolledWheelDocs = new Set<Document>();
+  /** 样式注入状态：shadow root 与「常显」取值都记着，任一变化才重写样式表 */
+  let scrolledStyleRoot: ShadowRoot | null = null;
+  let scrolledScrollbarAlways: boolean | null = null;
+  /** 「滚动中浮现」指示的卸载函数 + 当前宿主容器（换容器时先卸旧的） */
+  let detachScrolledLive: (() => void) | null = null;
+  let scrolledLiveHost: HTMLElement | null = null;
+  /** #container 尚未创建时的短重试（foliate 建渲染器比 openBook 返回晚） */
+  let scrolledScrollRetry: ReturnType<typeof setTimeout> | null = null;
+
+  function isScrolledFlowNow(): boolean {
+    return settings.flow === "scrolled";
+  }
+
+  /**
+   * 滚轮转发（挂在**内容文档**上，capture + passive:false）。
+   *
+   * 只有真的把增量交给了容器才 `preventDefault` —— 书内自带滚动区
+   * （代码块 / 长表格）由 `scrollContainerByWheel` 判出来并放行。
+   */
+  function onScrolledWheel(e: WheelEvent): void {
+    if (!isScrolledFlowNow()) return;
+    // 浮层（设置弹窗 / 词典 / 脚注 / 批注窗…）里的滚轮归浮层自己
+    if (isWheelOverOverlay(e)) return;
+    const container = getFoliateContainerEl();
+    if (!container) return;
+    if (scrollContainerByWheel(container, e)) {
+      e.preventDefault();
+      // 不让宿主的滚轮逻辑二次响应（iframe 内事件本不冒泡出去，这里只是保险）
+      e.stopPropagation();
+    }
+  }
+
+  function bindScrolledWheelOnDoc(doc: Document) {
+    if (scrolledWheelDocs.has(doc)) return;
+    scrolledWheelDocs.add(doc);
+    doc.addEventListener("wheel", onScrolledWheel as EventListener, { capture: true, passive: false });
+  }
+
+  function unbindScrolledWheelDocs() {
+    for (const doc of Array.from(scrolledWheelDocs)) {
+      doc.removeEventListener("wheel", onScrolledWheel as EventListener, { capture: true });
+    }
+    scrolledWheelDocs.clear();
+  }
+
+  /**
+   * 按当前 flow / 设置重新同步连续滚动的三件事：
+   *   ① 滚动条样式（注入 paginator shadow root）
+   *   ② 「滚动中浮现」指示
+   *   ③ 内容文档上的滚轮转发
+   *
+   * `#container` 在 foliate 渲染器的 shadow root 里，openBook 返回时可能还没建好，
+   * 所以取不到就短重试（最多 12 次 × 120ms ≈ 1.4s），比一次性放弃稳。
+   */
+  function syncScrolledScroll(attempt = 0): void {
+    if (scrolledScrollRetry != null) {
+      clearTimeout(scrolledScrollRetry);
+      scrolledScrollRetry = null;
+    }
+
+    if (!isScrolledFlowNow()) {
+      // 分页模式：撤掉转发与浮现指示（样式留着无害，切回来时按需重写）
+      unbindScrolledWheelDocs();
+      detachScrolledLive?.();
+      detachScrolledLive = null;
+      scrolledLiveHost = null;
+      return;
+    }
+
+    const renderer: any = (view as any)?.renderer;
+    const root: ShadowRoot | null = renderer?.shadowRoot ?? null;
+    const container = getFoliateContainerEl();
+
+    if (!root || !container) {
+      if (attempt < 12 && !isDestroyed) {
+        scrolledScrollRetry = setTimeout(() => {
+          scrolledScrollRetry = null;
+          if (!isDestroyed) syncScrolledScroll(attempt + 1);
+        }, 120);
+      }
+      return;
+    }
+
+    const always = settings.scrolledScrollbar === true;
+    if (scrolledStyleRoot !== root || scrolledScrollbarAlways !== always) {
+      ensureScrolledScrollbarStyle(root, always);
+      scrolledStyleRoot = root;
+      scrolledScrollbarAlways = always;
+    }
+    // 换书时 renderer / #container 可能换人，指示要跟着搬
+    if (scrolledLiveHost !== container) {
+      detachScrolledLive?.();
+      detachScrolledLive = attachScrolledLiveIndicator(container);
+      scrolledLiveHost = container;
+    }
+    for (const doc of attachedDocs) bindScrolledWheelOnDoc(doc);
+  }
+
+  /** 卸载连续滚动的全部监听（组件销毁 / 退出阅读时调用） */
+  function teardownScrolledScroll(): void {
+    unbindScrolledWheelDocs();
+    detachScrolledLive?.();
+    detachScrolledLive = null;
+    scrolledLiveHost = null;
+    if (scrolledScrollRetry != null) {
+      clearTimeout(scrolledScrollRetry);
+      scrolledScrollRetry = null;
+    }
+    scrolledStyleRoot = null;
+    scrolledScrollbarAlways = null;
+  }
+
   // 2026-08-29 Phase 1：双指捏合缩放——实时改字号（不立即持久化，松手即落盘由 store 自行处理）
   function setFontSizeLive(n: number) {
     const clamped = Math.min(36, Math.max(10, Math.round(n)));
@@ -8163,6 +8310,12 @@ import { getLogger } from "../core/logger.ts";
       settings = settingsStore.update({ wheelPageTurn: value !== false });
       // 开关直接决定 passive:false 的 wheel 监听挂不挂 ⇒ 必须重新同步。
       syncWheelTurnMount();
+      return;
+    }
+    if (path === "scrolledScrollbar") {
+      settings = settingsStore.update({ scrolledScrollbar: value !== false });
+      // 只重写注入的样式表：两态宽度相同（8px），**不重排**正文。
+      syncScrolledScroll();
       return;
     }
     if (path === "exportTarget") {
@@ -9022,6 +9175,89 @@ import { getLogger } from "../core/logger.ts";
   let noteCardBox = { left: 0, top: 0, ready: false };
   let noteCardRO: ResizeObserver | null = null;
   let noteLayoutSeq = 0;
+  /* ============================================================
+   * 2026-12-06：手机端的批注窗改用「蒙版 + 底部面板」（对齐 Readest 的 Sheet）
+   * ------------------------------------------------------------
+   * 用户拍板：只对 create / edit 两态换壳；preview / highlight（看已有批注）
+   * 仍是原来的锚定气泡，桌面完全不动（`isMobile()` 限定）。
+   *
+   * 🔴 这段判定**必须写成内联表达式**，不能抽成 `isNoteSheet()` 函数在模板里调用：
+   *   Svelte 4 的模板依赖分析只看表达式里出现过的标识符，`class:note-sheet={fn()}`
+   *   的依赖是 `fn`（函数常量）而不是 `noteEditor` ⇒ 开关卡片时 class 不会更新。
+   *   命令式路径（beginNoteCardLayout / layoutNoteCard）另用 `isNoteSheet()` 判断，
+   *   那里读的是 noteEditor 的当前值，赋值后立即生效，反而比 `$:` 快一拍。
+   * ============================================================ */
+  $: noteAsSheet =
+    noteEditor.visible &&
+    (noteEditor.mode === "create" || noteEditor.mode === "edit") &&
+    isMobile();
+
+  /** 同 `noteAsSheet`，供命令式路径（定位函数）用。 */
+  function isNoteSheet(): boolean {
+    return noteEditor.visible && (noteEditor.mode === "create" || noteEditor.mode === "edit") && isMobile();
+  }
+
+  /** 面板形态的抓手下拉：只在「拉得够远 / 甩得够快」时关闭（点蒙版语义）。 */
+  const NOTE_SHEET_DISMISS_PX = 72;
+  const NOTE_SHEET_DISMISS_VELOCITY = 0.5; // px/ms
+  let noteSheetDrag: { id: number; y0: number; y: number; t0: number; ly: number; lt: number; dy: number; v: number } | null = null;
+  let noteSheetPulling = false;
+  /** 下滑时蒙版淡出比例（1 = 原浓度），写进内联 opacity，避免为动画再开一层。 */
+  let noteSheetVeilFade = 1;
+
+  function noteGrabBar(): HTMLElement | null {
+    return (noteEditorEl?.querySelector(".reader-note-sheet-grab > i") as HTMLElement | null) ?? null;
+  }
+
+  function onNoteGrabDown(e: PointerEvent) {
+    if (!noteAsSheet) return;
+    const now = performance.now();
+    noteSheetDrag = { id: e.pointerId, y0: e.clientY, y: e.clientY, t0: now, ly: e.clientY, lt: now, dy: 0, v: 0 };
+    noteSheetPulling = true;
+    noteSheetVeilFade = 1;
+    try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* 老 WebView 无指针捕获 */ }
+    e.preventDefault();
+  }
+
+  function onNoteGrabMove(e: PointerEvent) {
+    const d = noteSheetDrag;
+    if (!d || d.id !== e.pointerId) return;
+    const now = performance.now();
+    const dy = Math.max(0, e.clientY - d.y0);
+    d.dy = dy;
+    // 速度取**瞬时**（上一次 move 到这一次），不能用平均：按住几百毫秒再甩，平均速度会被摊薄掉
+    d.v = (e.clientY - d.ly) / Math.max(1, now - d.lt);
+    d.y = e.clientY;
+    d.ly = e.clientY;
+    d.lt = now;
+    // 面板本体一律不写 transform（Protyle 的浮动栏是 fixed，祖先 transform 会劫走坐标系）
+    const bar = noteGrabBar();
+    if (bar) bar.style.transform = `translateY(${Math.min(26, dy * 0.62)}px)`;
+    noteSheetVeilFade = Math.max(0.12, 1 - dy / 260);
+    e.preventDefault();
+  }
+
+  function onNoteGrabUp(e: PointerEvent) {
+    const d = noteSheetDrag;
+    if (!d || d.id !== e.pointerId) return;
+    const { dy } = d;
+    noteSheetDrag = null;
+    noteSheetPulling = false;
+    noteSheetVeilFade = 1;
+    const bar = noteGrabBar();
+    if (bar) bar.style.transform = "";
+    try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); } catch { /* 同上 */ }
+    if (dy > NOTE_SHEET_DISMISS_PX || d.v > NOTE_SHEET_DISMISS_VELOCITY) onNoteDismiss();
+  }
+
+  /** 点蒙版 / 下拉挥开：先落库再关（与「点空白先 flush 再关」同一口径，不丢刚写的字）。
+   *  create 态且一个字都没写 ⇒ 按取消处理，不凭空留一条纯高亮。 */
+  async function onNoteDismiss() {
+    if (!noteEditor.visible) return;
+    const hasDraft = !!readNoteValue();
+    if (hasDraft || noteEditor.id) await onNoteSave();
+    else onNoteCancel();
+  }
   let noteProtyle: AnnEditor | null = null;
   let noteProtyleEmpty = true;
   /** 卡内编辑器是否持有焦点。2026-11-12：占位文案改为「空 **且** 未聚焦」才显示 ——
@@ -9500,6 +9736,10 @@ import { getLogger } from "../core/logger.ts";
     // 2026-10-24：滚轮翻页（仅分页模式）。wheel 事件不跨 iframe 边界，
     // 页面本体必须在内容文档上单独挂一份；连续滚动模式不挂（保住合成器滚动优化）。
     if (wheelTurnEnabled()) bindWheelTurnOnDoc(doc);
+    // 2026-12-07：连续滚动模式的滚轮转发。**也是**因为 wheel 不跨 iframe 边界 ——
+    // 但这里不是「不抢」而是「必须抢」：不转发的话滚轮完全没反应。
+    // 两套互斥（各自只在自己那一种 flow 下挂）。
+    if (isScrolledFlowNow()) bindScrolledWheelOnDoc(doc);
     // 翻页/分区点击等交互监听（仅注入一次，guard 由 attachedDocs 保证，避免重复绑定导致翻两页）
     injectPageTurn(doc);
     // 2026-08-27 晚（P2.2）：新文档就绪时按当前专注模式状态应用高亮 class
@@ -9534,6 +9774,8 @@ import { getLogger } from "../core/logger.ts";
   function detachAllContentDocs() {
     // 2026-10-24：滚轮翻页监听不走 docCleanups（挂/卸时机与模式相关），单独回收。
     unbindWheelTurnDocs();
+    // 2026-12-07：连续滚动的滚轮转发同理（流程见 syncScrolledScroll）。
+    unbindScrolledWheelDocs();
     for (const doc of attachedDocs) {
       const arr = docCleanups.get(doc);
       if (arr) {
@@ -10871,6 +11113,8 @@ import { getLogger } from "../core/logger.ts";
   /** 按实测尺寸把「锚点 + 四向」换算成卡片 left/top，并夹进内容区。 */
   function layoutNoteCard() {
     if (!noteEditor.visible || !noteEditorEl) return;
+    // 2026-12-06：面板形态位置全归 CSS（贴底 + 固定高度），不参与锚点夹紧
+    if (isNoteSheet()) return;
     const w = noteEditorEl.offsetWidth || NOTE_CARD_W;
     const h = noteEditorEl.offsetHeight || 190;
     let left: number;
@@ -10916,6 +11160,11 @@ import { getLogger } from "../core/logger.ts";
     noteLayoutSeq++;
     const seq = noteLayoutSeq;
     stopNoteCardObserver();
+    // 2026-12-06：面板形态没有「锚点」可算 —— 直接标记就绪，省掉 4 帧等尺寸的等待
+    if (isNoteSheet()) {
+      noteCardBox = { ...noteCardBox, ready: true };
+      return;
+    }
     noteCardBox = {
       // 2026-11-19 P1-5：预估落点也按「实际可用宽度」算，否则首帧会偏 (400-实际)/2
       left: Math.max(0, noteEditor.x - fitPopupWidth(NOTE_CARD_W) / 2),
@@ -16218,6 +16467,8 @@ import { getLogger } from "../core/logger.ts";
     if (timeTimer) clearInterval(timeTimer);
     if (attachTimer1) clearTimeout(attachTimer1);
     if (attachTimer2) clearTimeout(attachTimer2);
+    // 2026-12-07：连续滚动的滚轮转发 / 浮现指示 / 重试计时器
+    teardownScrolledScroll();
     if (toastTimer) clearTimeout(toastTimer);
     if (undoTimer) clearTimeout(undoTimer);
     if (hoverHideTimer) clearTimeout(hoverHideTimer);
@@ -17856,20 +18107,126 @@ import { getLogger } from "../core/logger.ts";
          （emoji 在深色下不跟随主题；文字按钮占横向空间）
        · `preview`（点已有批注）与 `highlight`（纯标注查看）**共用同一套骨架**，
          只在「有无笔记 / 有无原文」上有差别 —— 原先是两段几乎重复的 DOM。 -->
+  <!-- 脚注气泡（点击脚注引用 → 展示内容，不跳转；2026-08-25 新增） -->
+  {#if showFootnote}
+    <div class="reader-popover reader-footnote" bind:this={footnoteEl}>
+      <div class="reader-footnote-head">
+        <span class="reader-footnote-icon">💡</span>
+        <span class="reader-footnote-title">{footnoteType}</span>
+        <!-- 跳转到脚注原文所在页。target 为空（同章内联脚注 / 抽取失败）时
+             整个按钮不渲染 —— 灰按钮会让人以为功能坏了，不如不出现。 -->
+        {#if footnoteTarget}
+          <button
+            class="reader-footnote-jump"
+            on:click={jumpToFootnotePage}
+            title={t("跳转到脚注所在页")}
+          >{t("跳到脚注")}</button>
+        {/if}
+        <button class="reader-footnote-close" on:click={closeFootnote} title={t("关闭")}>✕</button>
+      </div>
+      <div class="reader-footnote-body" on:click={onFootnoteBodyClick}>
+        {#if footnoteLoading && !footnoteHTML}
+          <div class="reader-footnote-loading">⌛ {t("脚注加载中…")}</div>
+        {:else}
+          {@html footnoteHTML}
+        {/if}
+      </div>
+    </div>
+  {/if}
+
+  <!--快捷键提示面板（2026-10-10 抽到 ./ReaderHint.svelte 共用组件） -->
+  <ReaderHint visible={showShortcutHint} groups={shortcutHintGroups} onClose={() => (showShortcutHint = false)} />
+
+  <!-- 即时词典弹窗（复用 .hiword-dict-* 全局样式） -->
+  {#if dictPopup.visible}
+    <!-- 仅划词工具栏来源（sel）渲染遮罩：悬浮（hover）来源不能遮罩，否则会拦截 iframe 的 mousemove 取词 -->
+    {#if dictPopupSource === "sel"}
+      <div class="reader-dict-backdrop" on:click={closeDictPopup} aria-hidden="true"></div>
+    {/if}
+    <div class="reader-dict-popup" class:is-above={dictPopupPlacement === "above"} bind:this={dictPopupEl}
+         style={dictPopupStyle}
+         on:mouseenter={onDictPopupEnter} on:mouseleave={onDictPopupLeave}>
+      <div class="reader-dict-head">
+        <span>{t("词典")}</span>
+        <div class="reader-dict-head-actions">
+          <button class="reader-dict-send" on:click={toggleDictExpand} data-tip={dictExpanded ? t("收起完整释义") : t("展开完整释义（例句、词组、相关词）")}>{dictExpanded ? t("收起") : t("完整释义")}</button>
+          <button class="reader-dict-close" on:click={closeDictPopup} data-tip={t("关闭")} aria-label={t("关闭")}>✕</button>
+        </div>
+      </div>
+      <div class="reader-dict-body" on:click={onDictBodyClick}>{@html dictPopup.html}</div>
+    </div>
+    <!-- 词卡小尾巴：必须是 popup 的兄弟节点（popup 自带 overflow:auto，伪元素会被裁掉）。
+         带锚点开出来的卡（悬浮 / 划词 / 生词本）才有 tailX，退回工具栏坐标的卡不画尾巴。 -->
+    {#if dictTailX > 0}
+      <div class="reader-dict-tail" class:is-above={dictPopupPlacement === "above"}
+           style="left:{dictTailX}px; top:{dictPopup.y}px" aria-hidden="true"></div>
+    {/if}
+  {/if}
+
+  <!-- 自绘 Tooltip（2026-11-05）：浮层内唯一的提示层，由 [data-tip] 委托驱动。
+       pointer-events:none —— 提示绝不能挡住鼠标（否则自身触发 pointerout 闪烁）。
+       放在浮动层最后，z-index 由 --rz-tip 保证压在所有浮层内容之上。 -->
+  <!-- 批注编辑 / 查看浮层已废弃（2026-08-24 重构后点击高亮改弹底部工具栏，annEditor 无调用方），整段移除 -->
+      <!-- annEditor 卡片内容已移除（无调用方） -->
+
+  </div><!-- /.reader-floating-layer -->
+
+  {#if toastMsg}
+    <div class="reader-toast" class:reader-toast--error={toastKind === "error"}>
+      <span>{toastMsg}</span>
+      {#if toastUndo}
+        <button class="reader-toast-undo" on:click={undoDelete}>{t("撤销")}</button>
+      {/if}
+    </div>
+  {/if}
+
+  <!-- 2026-12-06：批注窗与提示层搬到 .reader-floating-layer **外面**。
+       根因：那层带 z-index:2，层内再大的 z-index 也只是它内部排序 ——
+       手机面板/蒙版要盖过顶栏底栏(--rz-toolbar=5)，必须由 .reader-view 这一层排序。
+       气泡形态视觉不受影响（4 < 5，仍被顶栏压住，与搬家前一致）。 -->
   {#if noteEditor.visible}
+    <!-- 2026-12-06 手机蒙版（对齐 Readest 的 Dialog overlay）。
+         点它 = 保存并关闭：沿用插件「点空白先 flush 再关」的口径，不丢刚写的字；
+         真正的丢弃只有「取消」按钮。面板形态独有，桌面/平板/查看态不渲染。 -->
+    {#if noteAsSheet}
+      <div
+        class="reader-note-veil"
+        class:instant={noteSheetPulling}
+        style="opacity:{noteSheetVeilFade}"
+        aria-hidden="true"
+        on:click={onNoteDismiss}
+      ></div>
+    {/if}
+    <!-- 2026-12-06：同一份 DOM、两套外壳。
+         气泡形态（桌面 / 平板 / preview / highlight）→ left/top 由 layoutNoteCard() 算；
+         面板形态（手机 create|edit）→ 位置与高度全归 CSS，style 留空。 -->
     <div
       class="reader-note-editor"
+      class:note-sheet={noteAsSheet}
       data-dismiss-ignore
       class:place-above={noteEditor.place==='above'}
       class:place-below={noteEditor.place==='below'}
       class:place-left={noteEditor.place==='left'}
       class:place-right={noteEditor.place==='right'}
-      class:measuring={!noteCardBox.ready}
+      class:measuring={!noteAsSheet && !noteCardBox.ready}
       bind:this={noteEditorEl}
-      style={`left:${noteCardBox.left}px;top:${noteCardBox.top}px`}
+      style={noteAsSheet ? "" : `left:${noteCardBox.left}px;top:${noteCardBox.top}px`}
       on:click={onNoteCardClick}
       on:focusout={onNoteFocusOut}
     >
+      <!-- 抓手：只在面板形态渲染（气泡没有「往下拉」这个语义）。
+           面板本体不做 transform，只让小条跟手 + 蒙版变淡。 -->
+      {#if noteAsSheet}
+        <div
+          class="reader-note-sheet-grab"
+          class:pulling={noteSheetPulling}
+          aria-hidden="true"
+          on:pointerdown={onNoteGrabDown}
+          on:pointermove={onNoteGrabMove}
+          on:pointerup={onNoteGrabUp}
+          on:pointercancel={onNoteGrabUp}
+        ><i></i></div>
+      {/if}
       <!-- 行 1 · 原文引用 + 时间（单行省略，不撑高卡片） -->
       <div class="reader-note-row-top">
         <div class="reader-note-excerpt" title={noteEditor.text}>
@@ -17967,7 +18324,7 @@ import { getLogger } from "../core/logger.ts";
              （那两个按钮最早写，图标组是后来改版加的）—— 并过来后
              `justify-content: space-between` 那行整块删掉，「间隔过大」自然消失。 -->
         {#if !isNoteViewer}
-          <button class="reader-note-icon" data-tip={t("取消")} aria-label={t("取消")} on:click={onNoteCancel}>
+          <button class="reader-note-icon ghost" data-tip={t("取消")} aria-label={t("取消")} on:click={onNoteCancel}>
             <span class="reader-note-ico">{@html SEL_ICONS.cancel}</span>
           </button>
           <button class="reader-note-icon primary" data-tip={t("保存")} aria-label={t("保存")} on:click={onNoteSave}>
@@ -17997,65 +18354,6 @@ import { getLogger } from "../core/logger.ts";
     </div>
   {/if}
 
-  <!-- 脚注气泡（点击脚注引用 → 展示内容，不跳转；2026-08-25 新增） -->
-  {#if showFootnote}
-    <div class="reader-popover reader-footnote" bind:this={footnoteEl}>
-      <div class="reader-footnote-head">
-        <span class="reader-footnote-icon">💡</span>
-        <span class="reader-footnote-title">{footnoteType}</span>
-        <!-- 跳转到脚注原文所在页。target 为空（同章内联脚注 / 抽取失败）时
-             整个按钮不渲染 —— 灰按钮会让人以为功能坏了，不如不出现。 -->
-        {#if footnoteTarget}
-          <button
-            class="reader-footnote-jump"
-            on:click={jumpToFootnotePage}
-            title={t("跳转到脚注所在页")}
-          >{t("跳到脚注")}</button>
-        {/if}
-        <button class="reader-footnote-close" on:click={closeFootnote} title={t("关闭")}>✕</button>
-      </div>
-      <div class="reader-footnote-body" on:click={onFootnoteBodyClick}>
-        {#if footnoteLoading && !footnoteHTML}
-          <div class="reader-footnote-loading">⌛ {t("脚注加载中…")}</div>
-        {:else}
-          {@html footnoteHTML}
-        {/if}
-      </div>
-    </div>
-  {/if}
-
-  <!--快捷键提示面板（2026-10-10 抽到 ./ReaderHint.svelte 共用组件） -->
-  <ReaderHint visible={showShortcutHint} groups={shortcutHintGroups} onClose={() => (showShortcutHint = false)} />
-
-  <!-- 即时词典弹窗（复用 .hiword-dict-* 全局样式） -->
-  {#if dictPopup.visible}
-    <!-- 仅划词工具栏来源（sel）渲染遮罩：悬浮（hover）来源不能遮罩，否则会拦截 iframe 的 mousemove 取词 -->
-    {#if dictPopupSource === "sel"}
-      <div class="reader-dict-backdrop" on:click={closeDictPopup} aria-hidden="true"></div>
-    {/if}
-    <div class="reader-dict-popup" class:is-above={dictPopupPlacement === "above"} bind:this={dictPopupEl}
-         style={dictPopupStyle}
-         on:mouseenter={onDictPopupEnter} on:mouseleave={onDictPopupLeave}>
-      <div class="reader-dict-head">
-        <span>{t("词典")}</span>
-        <div class="reader-dict-head-actions">
-          <button class="reader-dict-send" on:click={toggleDictExpand} data-tip={dictExpanded ? t("收起完整释义") : t("展开完整释义（例句、词组、相关词）")}>{dictExpanded ? t("收起") : t("完整释义")}</button>
-          <button class="reader-dict-close" on:click={closeDictPopup} data-tip={t("关闭")} aria-label={t("关闭")}>✕</button>
-        </div>
-      </div>
-      <div class="reader-dict-body" on:click={onDictBodyClick}>{@html dictPopup.html}</div>
-    </div>
-    <!-- 词卡小尾巴：必须是 popup 的兄弟节点（popup 自带 overflow:auto，伪元素会被裁掉）。
-         带锚点开出来的卡（悬浮 / 划词 / 生词本）才有 tailX，退回工具栏坐标的卡不画尾巴。 -->
-    {#if dictTailX > 0}
-      <div class="reader-dict-tail" class:is-above={dictPopupPlacement === "above"}
-           style="left:{dictTailX}px; top:{dictPopup.y}px" aria-hidden="true"></div>
-    {/if}
-  {/if}
-
-  <!-- 自绘 Tooltip（2026-11-05）：浮层内唯一的提示层，由 [data-tip] 委托驱动。
-       pointer-events:none —— 提示绝不能挡住鼠标（否则自身触发 pointerout 闪烁）。
-       放在浮动层最后，z-index 由 --rz-tip 保证压在所有浮层内容之上。 -->
   {#if tip.visible}
     <div
       class="reader-tip"
@@ -18066,19 +18364,6 @@ import { getLogger } from "../core/logger.ts";
     >{tip.text}</div>
   {/if}
 
-  <!-- 批注编辑 / 查看浮层已废弃（2026-08-24 重构后点击高亮改弹底部工具栏，annEditor 无调用方），整段移除 -->
-      <!-- annEditor 卡片内容已移除（无调用方） -->
-
-
-  {#if toastMsg}
-    <div class="reader-toast" class:reader-toast--error={toastKind === "error"}>
-      <span>{toastMsg}</span>
-      {#if toastUndo}
-        <button class="reader-toast-undo" on:click={undoDelete}>{t("撤销")}</button>
-      {/if}
-    </div>
-  {/if}
-  </div><!-- /.reader-floating-layer -->
 
   <!-- 2026-11-05 P0：AI 阅读助手（桌面右栏 / 移动端内嵌面板）。
        刻意放在 .reader-floating-layer **外面**：那层标了 aria-hidden="true"，
@@ -18156,6 +18441,23 @@ import { getLogger } from "../core/logger.ts";
     --rwd-pop-border: color-mix(in srgb, var(--rwd-pop-fg) 14%, transparent);
     --rwd-pop-danger: #c0353f;
     --rwd-pop-shadow: 0 6px 20px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.06);
+    /* 2026-12-06 批注面板（手机底部 sheet）令牌。
+       全部从上面的浮层/主题令牌派生，深色主题自动跟随，不另立一套硬编码。 */
+    --an-hair: var(--rwd-pop-border);           /* 1px 细线：分隔、描边 */
+    --an-field: var(--b3-theme-background-light, rgba(0, 0, 0, 0.04)); /* 内凹输入区 */
+    --an-hover: var(--rwd-pop-hover);
+    --an-inset-hi: rgba(255, 255, 255, 0.55);   /* 面板上沿的内高光 */
+    --an-accent: var(--b3-primary, #378add);
+    --an-accent-weak: var(--b3-theme-primary-light, rgba(55, 138, 221, 0.16));
+    --an-bar: var(--b3-primary, #378add);       /* 原文引用左侧竖线 */
+    --an-bar: color-mix(in srgb, var(--b3-primary, #378add) 46%, transparent);
+    --an-veil: rgba(0, 0, 0, 0.5);              /* 蒙版浓度（Readest 的 bg-black/50） */
+    --an-sheet-h: 38%;                          /* 面板占屏高 */
+    /* 面板底色必须是**不透明**且**跟主题走**的第二个令牌：
+       --rwd-pop-bg 带 6% 透明（气泡要透出书页），
+       --b3-theme-surface 在深色主题下不一定跟着变（实测 body.b3-theme-dark 时仍是浅色）
+       ⇒ 单独给一份，深色处显式覆盖。 */
+    --an-sheet-bg: var(--b3-theme-surface, var(--b3-theme-background, #fff));
     display: flex;
     flex-direction: column;
     /* 2026-08-24 修复（方案 B）：改为相对 flex 子项撑满 holder，
@@ -18193,6 +18495,13 @@ import { getLogger } from "../core/logger.ts";
     --rwd-pop-border: rgba(255, 255, 255, 0.10);
     --rwd-pop-danger: #e5646e;
     --rwd-pop-shadow: 0 6px 20px rgba(0, 0, 0, 0.34), 0 1px 3px rgba(0, 0, 0, 0.24);
+    /* 夜间：深底上白色内高光要压到几乎不可见，蒙版加深（否则压不住同深的正文） */
+    --an-inset-hi: rgba(255, 255, 255, 0.06);
+    --an-veil: rgba(0, 0, 0, 0.62);
+    --an-sheet-bg: #1c1d1f;
+    /* 输入区的 --b3-theme-background-light 在深色主题下也未必变深，
+       这里显式给「白 5.5%」，否则深色面板上会浮出一个浅色输入框。 */
+    --an-field: rgba(255, 255, 255, 0.055);
   }
   /* 夜间深色底上黑色投影本来就不明显，描边改用高亮白、投影加重才分得清边界 */
   :global(.b3-theme-dark) .reader-popover {
@@ -18830,7 +19139,8 @@ import { getLogger } from "../core/logger.ts";
   /* 自绘 Tooltip（2026-11-05）：浮层内唯一的提示层。
      ⚠️ 必须挂在 `.reader-floating-layer >` 下覆盖上面那条 `> * { pointer-events:auto }`
      （同特异性时后者在后、会赢）—— 提示一旦可命中，自身会触发 pointerout 导致闪烁。 */
-  .reader-floating-layer > .reader-tip {
+  /* 2026-12-06：提示层随批注窗一起搬到浮动层外（见模板注释），层级直接对 .reader-view 排序 */
+  .reader-view > .reader-tip {
     position: absolute;
     z-index: var(--rz-tip);
     pointer-events: none;
@@ -18851,7 +19161,7 @@ import { getLogger } from "../core/logger.ts";
     opacity: 0;
     transition: opacity 0.12s ease;
   }
-  .reader-floating-layer > .reader-tip.ready { opacity: 1; }
+  .reader-view > .reader-tip.ready { opacity: 1; }
 
   /* 2026-11-06：对齐微信读书的「小圆点 + 细竖条」。
      元素本身是 24px 透明热区（只管拖拽命中，不画出来）；圆点由 ::after 画在中心，
@@ -19788,6 +20098,220 @@ import { getLogger } from "../core/logger.ts";
     min-height: 0 !important;
   }
 
+  /* ================================================================
+   * 2026-12-06 · 手机批注面板（蒙版 + 底部 Sheet）
+   * ----------------------------------------------------------------
+   * 与锚定气泡**共用同一份 DOM**，只换外壳：加 `.note-sheet` 即可。
+   * 判定在 JS（`noteAsSheet`），CSS 不认断点、不写 @media —— 端判定铁律。
+   *
+   * 🔴 三条禁忌（比气泡更严格，面板更大更高，炸起来更明显）：
+   *  1) 面板根节点禁 transform / filter / backdrop-filter：
+   *     卡内是思源 Protyle，浮动格式栏是 position:fixed，任何建立包含块的祖先
+   *     都会把工具栏坐标系从「视口」改成「这张面板」⇒ 格式栏飞到屏幕外。
+   *     ⇒ 进场动画用 @keyframes（不带 fill，结束后 transform 自然回落 none），
+   *       不写 will-change:transform（它同样会建立包含块）。
+   *  2) 必须 overflow: visible：工具行的样式/色板浮层向上展开，
+   *     hidden 会把整块浮层裁掉（面板越高裁得越多）。滚动只交给编辑区。
+   *  3) 高度只认 --an-sheet-h 与 --re-kb（键盘占高）：禁 100vh ——
+   *     iOS 地址栏/工具栏会让 100vh 比可视区高，面板底会被吞掉一截。
+   * ================================================================ */
+  .reader-note-editor.note-sheet {
+    left: 0;
+    right: 0;
+    top: auto;
+    bottom: var(--re-kb, 0px);
+    width: auto;
+    max-width: none;
+    height: var(--an-sheet-h);
+    max-height: calc(100% - var(--re-kb, 0px) - 8px);
+    /* 底部安全区内边距只作用在面板自身，不挤进编辑区 */
+    padding: 0 0 max(12px, env(safe-area-inset-bottom, 0px));
+    gap: 0;
+    border: 0;
+    border-top: 1px solid var(--an-hair);
+    border-radius: 18px 18px 0 0;
+    /* 🔴 必须**不透明**：--rwd-pop-bg 带 6% 透明（气泡形态要透出书页才好看），
+       但面板大面积贴底时，正文会从头字幕到输入框里透上来 —— 截图里一眼就脏。 */
+    background: var(--an-sheet-bg);
+    box-shadow:
+      0 -1px 0 var(--an-inset-hi) inset,
+      0 -20px 48px -14px rgba(15, 23, 42, 0.3),
+      0 -2px 10px rgba(15, 23, 42, 0.05);
+    /* 压过顶栏/底栏(--rz-toolbar=5)，但仍低于 --rz-tip(30) 与图片灯箱(60) */
+    z-index: calc(var(--rz-toolbar) + 3);
+    overflow: visible;
+    animation: re-note-sheet-in var(--reword-dur-slow, 300ms) var(--reword-ease);
+  }
+  @keyframes re-note-sheet-in {
+    from { transform: translateY(102%); }
+    to   { transform: translateY(0); }
+  }
+  :global(.b3-theme-dark) .reader-note-editor.note-sheet {
+    box-shadow:
+      0 -1px 0 var(--an-inset-hi) inset,
+      0 -20px 56px -14px rgba(0, 0, 0, 0.62);
+  }
+  /* 面板不透明，毛玻璃那一层纯属每帧重绘的浪费；小三角也没有意义（不锚选区） */
+  .reader-note-editor.note-sheet::before,
+  .reader-note-editor.note-sheet::after { display: none; }
+
+  /* 抓手：22px 高，里面一根 36×4 的小条（Readest 的 h-6 + h-1 w-10 同款比例）。
+     touch-action:none 必须给 —— 否则 iOS 会把手势判成滚动页面，pointermove 直接断。 */
+  .reader-note-sheet-grab {
+    flex: 0 0 auto;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: none;
+    cursor: row-resize;
+  }
+  .reader-note-sheet-grab > i {
+    display: block;
+    width: 36px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--rwd-pop-fg);
+    opacity: 0.26;
+    transition: transform 0.16s var(--reword-ease), opacity 0.16s linear;
+  }
+  .reader-note-sheet-grab:hover > i { opacity: 0.38; }
+  .reader-note-sheet-grab.pulling > i { opacity: 0.5; transition: none; }
+
+  /* 蒙版：点它 = 保存并关闭。z 比面板低一层，参差由层序保证，不靠透明度。 */
+  .reader-note-veil {
+    position: absolute;
+    inset: 0;
+    z-index: calc(var(--rz-toolbar) + 2);
+    background: var(--an-veil);
+    transition: opacity 0.2s linear;
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* 拖动中要跟手，不能有 200ms 的过渡滞后 */
+  .reader-note-veil.instant { transition: none; }
+
+  /* 行 1 · 原文引用：一道竖向强调线 + 最多两行（面板宽，比气泡多给一行） */
+  .note-sheet .reader-note-row-top { padding: 2px 14px 10px; }
+  .note-sheet .reader-note-excerpt {
+    padding: 1px 0 1px 10px;
+    border-left: 2.5px solid var(--an-bar);
+    border-radius: 0;
+    background: transparent;
+    color: var(--rwd-pop-dim);
+    font-size: 12.5px;
+    line-height: 1.6;
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    text-overflow: clip;
+  }
+  .note-sheet .reader-note-time { color: var(--rwd-pop-dim); }
+
+  /* 行 2 · 工具行：与气泡同一批控件，只换「形」—— 32px 方块、10px 圆角、细描边 */
+  .note-sheet .reader-note-tools { padding: 0 14px 12px; gap: 6px; }
+  .note-sheet .reader-note-fold {
+    height: 32px;
+    padding: 0 10px 0 9px;
+    border-radius: 10px;
+    border-color: var(--an-hair);
+    background: transparent;
+    font-size: 13px;
+  }
+  .note-sheet .reader-note-fold:hover,
+  .note-sheet .reader-note-fold.open {
+    background: var(--an-hover);
+    border-color: var(--an-hair);
+  }
+  .note-sheet .reader-note-fold-label { font-size: 13px; }
+  .note-sheet .reader-note-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+    border-color: var(--an-hair);
+    background: transparent;
+  }
+  .note-sheet .reader-note-icon:hover {
+    background: var(--an-hover);
+    border-color: var(--an-hair);
+    color: var(--rwd-pop-fg);
+  }
+  /* 语义分级（从用户截图里读出来的层次）：复制/导出是次级（有描边），
+     取消是轻操作（无框），保存是唯一实心主按钮 —— 八个按钮一样重会显得吵。 */
+  .note-sheet .reader-note-icon.ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--rwd-pop-dim);
+  }
+  .note-sheet .reader-note-icon.ghost:hover {
+    background: var(--an-hover);
+    border-color: transparent;
+    color: var(--rwd-pop-fg);
+  }
+  .note-sheet .reader-note-icon.primary {
+    color: #fff;
+    background: var(--an-accent);
+    border-color: var(--an-accent);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.18);
+  }
+  .note-sheet .reader-note-icon.primary:hover {
+    background: var(--an-accent);
+    border-color: var(--an-accent);
+    filter: brightness(1.06);
+  }
+  .note-sheet .reader-note-sep { height: 18px; margin: 0 5px; }
+  .note-sheet .reader-note-ico,
+  .note-sheet .reader-note-icon :global(svg) { width: 17px; height: 17px; }
+
+  /* 折叠浮层：面板里改成**向上**展开（编辑区在下方，不能被盖住）。
+     8px 间距 + 12px 圆角，与面板同一套圆角体系（20/16/12/10）。 */
+  .note-sheet .reader-note-pop {
+    top: auto;
+    bottom: calc(100% + 8px);
+    border-radius: 12px;
+    box-shadow: 0 10px 28px -8px rgba(15, 23, 42, 0.32), 0 2px 6px rgba(15, 23, 42, 0.08);
+    animation: none;
+  }
+  .note-sheet .reader-note-opt { width: 32px; height: 32px; border-radius: 8px; }
+
+  /* 行 3 · 编辑区：一块内凹的输入面板（不是一大片空白色块）。
+     flex:1 + min-height:0 才能让它在面板里吸收剩余高度；滚动只在这层。
+     ⚠️ width 必须 auto（不能 100%）：左右各 14px margin 会让 100% 溢出 28px。 */
+  .note-sheet .reader-note-protyle {
+    flex: 1 1 auto;
+    width: auto;
+    min-height: 0;
+    max-height: none;
+    margin: 0 14px 12px;
+    padding: 12px 14px;
+    border-color: transparent;
+    border-radius: 12px;
+    background: var(--an-field);
+    box-shadow: 0 1px 0 var(--an-inset-hi) inset;
+    font-size: 16.5px;
+    line-height: 1.68;
+    letter-spacing: 0.005em;
+    /* 滚动只在这一层（面板根节点是 overflow:visible，否则工具行浮层被裁） */
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    transition: background 0.14s linear, border-color 0.14s linear, box-shadow 0.14s linear;
+  }
+  /* 聚焦才出 accent 描边 + 3px 环：不抢刚弹出时的注意力，也避免「一直亮着像输入框在叫」 */
+  .note-sheet .reader-note-protyle:focus-within {
+    border-color: var(--an-accent);
+    background: var(--rwd-pop-bg);
+    box-shadow: 0 0 0 3px var(--an-accent-weak);
+  }
+  .note-sheet .reader-note-protyle.empty::before {
+    top: 12px;
+    left: 14px;
+    right: 14px;
+    font-size: 16.5px;
+    line-height: 1.68;
+    color: var(--rwd-pop-dim);
+  }
+
   /*⚠️ 2026-10-08 删除了原「行 4 · 动作区」的全部样式：
      `.reader-note-actions` / `.reader-note-kbd` / `.reader-note-kbd-cap`
      / `.reader-note-btn` / `.reader-note-btn-primary`。
@@ -19898,8 +20422,9 @@ import { getLogger } from "../core/logger.ts";
   .reader-dict-popup {
     /* 2026-08-23 修复：position:fixed → absolute */
     position: absolute;
-    /* 2026-08-24 修复：z-index 降到 3 */
-    z-index: 3;
+    /* 2026-12-06：随模板搬出 .reader-floating-layer（那层只有 z:2，层内再大也压不住面板）。
+       取 20：压过手机批注面板(8)与顶底栏(5)，仍低于提示层(30)与图片灯箱(60)。 */
+    z-index: 20;
     width: 360px;
     /* 2026-11-19 P1-6：360px 在 360px 屏上必然贴边，88vw 又只给 317px（比工具栏还窄）。
        改成「左留 12、右留 12」，与 JS 的 clampDictPopupBox 保持一致。 */

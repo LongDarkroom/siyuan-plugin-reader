@@ -1001,7 +1001,8 @@ export const TABS: TabDef[] = [
           },
           {
             // 2026-10-24 新增：滚轮翻页。
-            // 仅分页模式生效 —— 连续滚动模式下正文本来就能滚，滚轮归原生滚动管。
+            // 仅分页模式生效 —— 连续滚动模式下滚轮交给滚动容器自己滚（由插件
+            // 在 iframe 里转发，见 scrolled-scroll.ts；两套互斥，不会一次滚两下）。
             // 判定写在 wheelPageTurn 消费侧（ReaderView.onReaderWheel）：
             // `settings.flow !== "paginated"` 直接放行不拦截。
             path: "wheelPageTurn",
@@ -1010,6 +1011,24 @@ export const TABS: TabDef[] = [
             ctrl: "switch",
             showIf: (s) => s.flow === "paginated",
             hint: t("滚到底再滚一次才翻页"),
+          },
+          {
+            // 2026-12-07 新增：连续滚动的滚动条显隐。
+            //
+            // 滚动模式下 foliate 的 #container 是 overflow:auto，右缘会挂一条
+            // 15px 亮灰滚动条 —— 深色主题下就是一条压着书页的亮线，用户反馈
+            // 「影响观感」；但也有人靠它判断还剩多少，所以做成开关而不是砍掉。
+            //
+            // 关（默认）= 8px 自定义条、thumb 透明 → 滚动时浮现、停 1 秒淡出
+            // 开        = 常显
+            // 两态宽度相同，切开关**不重排**（见 scrolled-scroll.ts 头注释）。
+            path: "scrolledScrollbar",
+            label: t("显示滚动条"),
+            ctrl: "switch",
+            showIf: (s) => s.flow === "scrolled",
+            // 文案纪律：行内说明 ≤16 字，ⓘ 只留给手势边界与发音人四处
+            //（test/smoke-settings-schema.test.mjs 会卡）。这里压缩成一句。
+            hint: t("关掉后只在滚动时浮现"),
           },
         ],
       },
