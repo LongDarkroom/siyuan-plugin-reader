@@ -26,6 +26,9 @@ import { getLogger } from "../core/logger.ts";
   // 2026-11-19 P2-3：极窄档（380/420）不再用 @media 魔法数，改成根节点状态类，
   // 与 BREAKPOINTS 同源（re-narrow / re-tiny）。
   import { BREAKPOINTS } from "../core/responsive.ts";
+  // 【临时诊断 · 2026-12-05】批注卡「键盘弹起后自己收」取证，验完连 diag.ts 一起删
+  import { pushNoteTrace } from "../core/diag.ts";
+  import { pushGestureTrace } from "../core/diag.ts";
   // 2026-11-15 移动端全量走通 P0：AI 面板承载决策（内嵌 / 右栏、全屏 / 半屏）的唯一真源
   import { decideAiEntry } from "./ai-entry.ts";
   // [REword 2026-09-02] 界面分流：按书籍格式自动切换「图书界面 / PDF 界面」。
@@ -238,7 +241,21 @@ import { getLogger } from "../core/logger.ts";
     type AiSettings,
   } from "../ai/ai-settings";
   // 2026-08-28：连续朗读控制器（参考 Readest：多引擎 system/youdao/edge + 句子高亮 + 控制条）
-  import { ReaderTtsController, DEFAULT_REWORD_TTS, type RewordTtsSettings, type TtsState } from "./reader-tts";
+  // 2026-12-05：朗读配置分「共享基线 + 本机覆盖」两层，见 reader-tts.ts 文件末尾的设备覆盖层。
+  import {
+    ReaderTtsController,
+    DEFAULT_REWORD_TTS,
+    resolveTtsSettings,
+    pickTtsDeviceOverride,
+    saveTtsDeviceOverride,
+    clearTtsDeviceOverride,
+    isTtsDeviceScoped,
+    withSharedDeviceFields,
+    listSystemVoices,
+    type RewordTtsSettings,
+    type TtsState,
+    type SystemVoiceInfo,
+  } from "./reader-tts";
   import { putFile, removeFile } from "../siyuan/api";
   import { sqlQuery, sqlEscape } from "../siyuan/attrs";
   // 2026-11-17：PDF 整本翻译 → 双语对照 PDF（静态 import：catch 块里要用 PdfTranslateError）
@@ -628,6 +645,16 @@ import { getLogger } from "../core/logger.ts";
   let ttsVoiceListenerBound = false;
   // 控制条语速滑块防抖持久化定时器（拖动时实时生效，停止后落盘）
   let rateSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  // 2026-12-05 移动端朗读面板（原型 demo/移动端朗读-UI原型-2026-12-05.html）：
+  // 手机上没有 Ctrl+T，入口只有顶栏 ⋯ 菜单；朗读条压成「前后句 + 播放 + 句进度 + ⋯」，
+  // 语速/引擎/发音人/高亮/定时都收进 ⋯ 上滑面板，避免 9 个控件在 390px 里挤成一排滚动条。
+  let showTtsSheet = false;
+  let ttsSheetView: "main" | "voices" = "main";
+  let ttsVoiceLang: "en" | "zh" = "en";
+  let ttsPickerVoices: SystemVoiceInfo[] = [];
+  let ttsPickerState: "loading" | "ready" | "empty" = "loading";
+  // 「所有设备 / 仅这台设备」分段；true = 本机覆盖层存在（嗓音不参与同步）
+  let ttsScopeDevice = false;
   function loadTtsVoices() {
     try {
       const synth =
@@ -648,6 +675,115 @@ import { getLogger } from "../core/logger.ts";
       }
     } catch { /* 忽略 */ }
   }
+  // ============================================================
+  // 2026-12-05：朗读配置分层（共享基线 / 本机覆盖）
+  // ============================================================
+  // ttsSharedBase 记住 Plugin 读出来的**原始**共享配置。写回时用它把 4 个设备字段
+  // 还原，否则「手机改了引擎」会顺着 saveTtsSettings 写进共享文件，把桌面的一起改掉。
+  let ttsSharedBase: Partial<RewordTtsSettings> | null = null;
+
+  function resolveTts(): RewordTtsSettings {
+    const raw = (getTtsSettings?.() as Partial<RewordTtsSettings> | null) || null;
+    if (raw) ttsSharedBase = { ...raw };
+    // seedDevice 只在移动端为 true：手机嗓音必然与桌面不同，默认就该独立；
+    // 桌面保持「跟随共享」，不无端多出一份重复配置。
+    return resolveTtsSettings(raw, isMobile());
+  }
+
+  function persistTts(cfg: RewordTtsSettings = ttsCfg) {
+    const snapshot: RewordTtsSettings = { ...cfg };
+    if (isTtsDeviceScoped()) {
+      saveTtsDeviceOverride(pickTtsDeviceOverride(snapshot));
+      void saveTtsSettings?.(withSharedDeviceFields(snapshot, ttsSharedBase));
+    } else {
+      clearTtsDeviceOverride();
+      void saveTtsSettings?.({ ...snapshot });
+    }
+  }
+
+  /**
+   * 分段切换。
+   *   仅这台设备：把当前嗓音/引擎钉在本机 localStorage，共享配置**保持原样**。
+   *   所有设备：清掉本机覆盖，并把当前这套写进共享 —— 其他设备除非自己改过，
+   *           否则会跟着变（改过的仍以本机为准，这是设备的天然边界）。
+   */
+  function setTtsScopeDevice(on: boolean) {
+    ttsScopeDevice = on;
+    if (on) {
+      saveTtsDeviceOverride(pickTtsDeviceOverride(ttsCfg));
+    } else {
+      clearTtsDeviceOverride();
+      persistTts();
+    }
+    ttsController?.setSettings(ttsSettingsNow());
+  }
+
+  function openTtsSheet() {
+    syncTtsCfg();
+    ttsScopeDevice = isTtsDeviceScoped();
+    ttsSheetView = "main";
+    showTtsSheet = true;
+  }
+  function closeTtsSheet() {
+    showTtsSheet = false;
+    ttsSheetView = "main";
+  }
+
+  /** 打开发音人列表。三态（读取中 / 已就绪 / 无可用）在模板里各自有出口。 */
+  async function openVoicePicker(lang: "en" | "zh") {
+    ttsVoiceLang = lang;
+    ttsSheetView = "voices";
+    ttsPickerState = "loading";
+    ttsPickerVoices = [];
+    try {
+      const list = await listSystemVoices(lang);
+      // 期间用户可能已退出面板：用当前状态兜一下，避免把旧结果写回去
+      if (ttsSheetView !== "voices" || ttsVoiceLang !== lang) return;
+      ttsPickerVoices = list;
+      ttsPickerState = list.length ? "ready" : "empty";
+    } catch {
+      ttsPickerState = "empty";
+    }
+  }
+
+  function pickTtsVoice(uri: string) {
+    const key: "preferVoiceURIEn" | "preferVoiceURIZh" = ttsVoiceLang === "en" ? "preferVoiceURIEn" : "preferVoiceURIZh";
+    ttsCfg = { ...ttsCfg, [key]: uri || undefined };
+    persistTts(ttsCfg);
+    ttsController?.setSettings(ttsSettingsNow());
+    ttsSheetView = "main";
+  }
+
+  function retryVoicePicker() {
+    void openVoicePicker(ttsVoiceLang);
+  }
+
+  function voiceUriNow(lang: "en" | "zh"): string {
+    return (lang === "en" ? ttsCfg.preferVoiceURIEn : ttsCfg.preferVoiceURIZh) || "";
+  }
+  /**
+   * 行尾只显示嗓音短名（Tingting / Samantha），不显示完整 voiceURI ——
+   * 系统 voiceURI 形如 "com.apple.voice.compact.en-US.Samantha"，整串会把行撑爆。
+   */
+  function voiceLabelNow(lang: "en" | "zh"): string {
+    const uri = voiceUriNow(lang);
+    if (!uri) return t("系统默认");
+    return uri.split(".").pop() || uri;
+  }
+
+  // 手机端只保留三种引擎：Edge 跨网络合成在移动数据下延迟高、易断句、必须联网，
+  // 在手机上往往表现为「点了半天不出声」。桌面仍给全量（含 Edge）。
+  const TTS_ENGINE_OPTIONS = [
+    { value: "auto", label: t("自动（推荐）") },
+    { value: "system", label: t("系统语音") },
+    { value: "youdao", label: t("有道在线") },
+    { value: "edge", label: t("Edge 在线") },
+    { value: "iflytek", label: t("讯飞语音") },
+  ];
+  $: ttsEngineOptions = isMobile()
+    ? TTS_ENGINE_OPTIONS.filter((o) => o.value !== "edge")
+    : TTS_ENGINE_OPTIONS;
+
   // 2026-08-27 重设计：双语对照状态与注入句柄
   let bilingualOn = false;
   /**
@@ -1778,6 +1914,35 @@ import { getLogger } from "../core/logger.ts";
   }
 
   /**
+   * 统一「模态浮层」判定（P1，2026-12-06）。
+   *
+   * 这些面板打开时，点正文/按下快捷键的语义是「先把浮层收起来」，
+   * 而不是开合上下栏或翻页。此前这条 8 项布尔被抄了 4 遍
+   * （retractChromeOnRelocate / 触屏点按 / toggleToolbar / onContentChromeClick），
+   * 其中 3 处漏了 showShortcutHint ⇒ 快捷键面板开着时点正文会去开合工具栏。
+   * 现在统一从这里问，新增浮层只改这一处。
+   *
+   * ⚠️ 必须用普通函数而不是 `$:` 派生值：调用点要读「此刻」的状态，
+   * 而这些字段有的在文件更靠后的位置声明（如 showMoreMenu / noteEditor），
+   * 派生值在初始化时求值会撞 TDZ；函数体在调用时才读，天然安全。
+   */
+  function hasModalOverlay(): boolean {
+    return !!(
+      showSettings || showSearch || showMoreMenu || showShortcutHint ||
+      showToc || showMarks || activeDrawer || showFootnote ||
+      noteEditor.visible
+    );
+  }
+
+  /**
+   * 「有东西可收」的宽口径：模态浮层 + 瞬时浮层（划词工具栏 / 词典气泡 / 图片灯箱）。
+   * 用于「点空白」这类早退闸门 —— 只要还有任何浮层，就不能当作点在了正文上。
+   */
+  function hasAnyOverlay(): boolean {
+    return hasModalOverlay() || selToolbar.visible || dictPopup.visible || imgView.open;
+  }
+
+  /**
    * 浮层打开时保持顶栏可见。只动 topBarKept，不改 chromePinned ——
    * 用户没点开栏时，关掉浮层后栏应回到收起态。
    */
@@ -1815,10 +1980,7 @@ import { getLogger } from "../core/logger.ts";
     if (!topBarRevealed && !bottomBarRevealed) return;
     if (chromePointerHeld) return;
     if (performance.now() - lastChromeInteractionMs < 600) return;
-    if (
-      showSettings || showSearch || showMoreMenu || showShortcutHint ||
-      showToc || showMarks || activeDrawer || showFootnote || noteEditor.visible
-    ) return;
+    if (hasModalOverlay()) return;
     collapseChrome();
   }
 
@@ -1840,7 +2002,7 @@ import { getLogger } from "../core/logger.ts";
       if (isDestroyed || !opened) return;
       chromePinned = true;
       topBarKept = false;
-      toast(t("点顶部中间的小圆点可以展开上下栏，点正文其他位置收起"), 4200);
+      toast(t("点正文任意位置可展开上下栏，再点一次收起"), 4200);
     }, 900);
   }
 
@@ -3331,6 +3493,36 @@ import { getLogger } from "../core/logger.ts";
     let touchX = 0;
     let touchY = 0;
     let touchT = 0;
+    /* 2026-12-06 修复「左手翻页偶尔翻回上一页」：手势归属追踪。
+     * 起手那根手指的 identifier（-1 = 无常驻手势），以及「本次手势被多指污染」标志。
+     * 左手单手持机时手掌/拇指根常同时压屏，构成 2+ 指；旧代码只在 touches.length===1
+     * 时记录起点，多指起手后 touchX/touchT 会**停留在上一次手势的坐标**，
+     * 而 touchend 又用 changedTouches[0]（最后抬起的那根，可能是手掌）去减它 ——
+     * dx 变成与本次手势无关的大位移 ⇒ 随机方向翻页。
+     * 现在只认「起手那根手指」且全程单指的手势。 */
+    let touchId = -1;
+    let gestureDirty = false;
+    /* 本段手势是否仍在进行（起手 → 全部抬起）。
+     * ⚠️ 只看 touchId 不行：identifier 会被浏览器**复用**（很多环境每段触摸都从 0 开始），
+     * 于是「上一段手势的 id」与「新一段手势的 id」相等 ⇒ 若只按 id 判定，
+     * 新手势会被误认为「起手那根还在屏上」而拒绝认起点 —— 表现为**滑动之后再也点不动**
+     * （gestureMoved 还停在上一段的 true）。用独立的布尔量才准。 */
+    let gestureActive = false;
+    /* 2026-12-06 P0（对齐 Readest）：本次手势「已经明显移动过」。
+     *
+     * 旧判定只看抬手那一刻的**净位移**（|dx|<12 且 dt<350 就算点按）。
+     * 问题：滑动途中手指抬起再落下、或收手时轻蹭一下，净位移被重新起算成接近 0，
+     * 于是「滑了一整屏」被判成「点一下」——而触屏点按现在的语义是开合上下栏，
+     * 所以滑动翻页会莫名其妙把工具栏唤出来。
+     *
+     * Readest 的做法是 moved 闸门：touchmove 里累计最大位移，越过 slop 就置真，
+     * 之后**整段手势再也不可能**进入点按分支（它永不复位，只在下次 touchstart 清）。
+     * 15px 比点按位移上限 12px 略大，正好把「点」和「滑」分开。
+     */
+    let gestureMoved = false;
+    const GESTURE_MOVE_SLOP = 15;
+    /* 2026-12-06 P0：滑动结束后浏览器会**合成一次 click**（落点≈抬手位置）。
+     * 由顶层 swipeClickGuard 统一登记，见 onTouchEnd 与 onContentChromeClick。 */
     // 双指捏合缩放状态
     let pinchDist0 = 0;
     let pinchFont0 = 0;
@@ -3362,9 +3554,22 @@ import { getLogger } from "../core/logger.ts";
     const onTouchStart = (e: TouchEvent) => {
       if (e.touches.length === 1) {
         const t = e.touches[0];
-        touchX = t.clientX;
-        touchY = t.clientY;
-        touchT = Date.now();
+        /* 2026-12-06 P0：**只在没有活动手势时才认起点**。
+         * 旧代码只要看到「现在是一根手指」就无条件重写 touchX/touchT，
+         * 滑动途中多出来的那一下轻触会把起点搬到当前位置 ⇒ 净位移归零 ⇒ 判成点按。
+         * 现在：本段手势还在进行时（gestureActive），任何新事件都不改起点。 */
+        const active =
+          gestureActive &&
+          (touchId < 0 || Array.from(e.touches).some((x) => x.identifier === touchId));
+        if (!active) {
+          touchX = t.clientX;
+          touchY = t.clientY;
+          touchT = Date.now();
+          touchId = t.identifier;
+          gestureActive = true;
+          gestureDirty = false;
+          gestureMoved = false;
+        }
         // [REword patch 2026-08-29] Phase 2 长按检测启动
         // 500ms 静止触发长按弹菜单（仅单指）
         longPressStartX = t.clientX;
@@ -3410,16 +3615,27 @@ import { getLogger } from "../core/logger.ts";
         // 记录捏合初值（仅记录，不在 start 改变字号）
         pinchDist0 = touchDist(e);
         pinchFont0 = settings.fontSize;
+        // 多指参与 ⇒ 本次手势不再参与翻页/点按判定（先落的手指起点已过期）
+        gestureDirty = true;
         // 多指触摸取消长按
         if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
       } else {
         // 3+ 指：取消长按
+        gestureDirty = true;
         if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
       }
     };
     trackDocListener(doc, "touchstart", onTouchStart, { passive: true });
 
     const onTouchMove = (e: TouchEvent) => {
+      /* 2026-12-06 P0：先更新「已移动」闸门 —— 只要起手那根手指在屏上移动过 slop，
+       * 整段手势就永不进入点按分支（本地位移按起手点算，不受中途换指影响）。 */
+      if (!gestureMoved && touchId >= 0) {
+        const t = Array.from(e.touches).find((x) => x.identifier === touchId);
+        if (t && Math.hypot(t.clientX - touchX, t.clientY - touchY) >= GESTURE_MOVE_SLOP) {
+          gestureMoved = true;
+        }
+      }
       // 双指捏合：实时缩放字号，并阻止系统缩放/滚动
       if (e.touches.length === 2 && pinchDist0 > 0) {
         e.preventDefault();
@@ -3459,10 +3675,46 @@ import { getLogger } from "../core/logger.ts";
     const onTouchEnd = (e: TouchEvent) => {
       // 仍有手指按着（如捏合收尾过渡）不处理
       if (e.touches.length > 0) return;
+      // 本段手势结束：下一次 touchstart 必须重新认起点（identifier 会被复用，见 gestureActive 注释）
+      gestureActive = false;
       // 取消长按定时器（松手 = 不再触发）
       if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
+      /* 【临时手势取证 · P1 2026-12-06】
+       * 每段手势只记一行「最终走了哪条分支 + 位移/时长 + 状态位」，环形 20 条。
+       * 真机复现「滑动却唤出上下栏」后，用命令面板「RE 阅读器：环境诊断」读一次即可坐实。
+       * 只读状态、不参与任何判定；验完随 core/diag.ts 的 pushGestureTrace 一起删。 */
+      const traceEnd = (
+        branch: string,
+        o: { dx?: number; dy?: number; dt?: number; pinch?: boolean; guard?: boolean } = {},
+      ): void => {
+        pushGestureTrace({
+          at: 0, // 由 pushGestureTrace 用当前时刻覆盖
+          branch,
+          dx: o.dx ?? NaN,
+          dy: o.dy ?? NaN,
+          dt: o.dt ?? NaN,
+          moved: gestureMoved,
+          dirty: gestureDirty,
+          tapZone: settings.tapZoneTurn === true,
+          guard: o.guard === true,
+        });
+      };
+      /* 2026-12-06 P0：只要本段手势发生过移动，就登记「接下来的合成 click 一律作废」。
+       * 记的是**抬手落点**——浏览器合成的 click 坐标与它几乎重合，而用户真要点一下
+       * 屏幕别处时落点会差得远，不会被误伤。必须在下面各个 return 之前写。 */
+      if (gestureMoved) {
+        const end = e.changedTouches[0];
+        if (end) {
+          swipeClickGuard = {
+            until: performance.now() + SWIPE_CLICK_SUPPRESS_MS,
+            x: end.clientX,
+            y: end.clientY,
+          };
+        }
+      }
       // 捏合结束：复位，字号已由 move 实时写入（store 落盘）
       if (pinchDist0 > 0) {
+        traceEnd("pinch", { pinch: true });
         pinchDist0 = 0;
         return;
       }
@@ -3473,15 +3725,33 @@ import { getLogger } from "../core/logger.ts";
       try {
         const sel = doc.getSelection?.();
         if (sel && !sel.isCollapsed && typeof sel.toString === "function" && sel.toString().trim()) {
+          traceEnd("selection");
           scheduleReadSelection();
           return; // 有选区：不参与翻页/点按判定
         }
       } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · touchend selection", "debug"); }
-      const c = e.changedTouches[0];
-      if (!c) return;
+      /* 2026-12-06：只认「起手那根手指」的落点。
+       * ① gestureDirty：本次手势出现过多指（左手手掌误触）⇒ 记录的起点已不可信，整段作废；
+       * ② changedTouches 里必须能按 identifier 找回起手那根 —— 若最后抬起的是手掌，
+       *    这里直接返回，绝不会拿手掌坐标去减拇指起点（那正是随机翻页的来源）。 */
+      if (gestureDirty) { traceEnd("dirty"); return; }
+      const c = Array.from(e.changedTouches).find((t) => t.identifier === touchId);
+      if (!c) { traceEnd("no-touch-id"); return; }
       const dx = c.clientX - touchX;
       const dy = c.clientY - touchY;
       const dt = Date.now() - touchT;
+      /* 2026-12-06 P0：移动过的手势到此为止，后面的「双击 / 横滑 / 点按」一律不判。
+       * 这一行同时修掉两个旧问题：①滑动末尾的抬手被 double-tap 逻辑记成「第一次点」，
+       * 下一次真双击会隔空命中；②滑动被净位移误判成点按（开合上下栏）。
+       *
+       * 顺带删掉了自写的「|dx|>48 横滑翻页」分支 —— 滑动翻页交给 foliate paginator：
+       * 它的 #onTouchMove / snap() 本就是完整一套（逐帧跟手、速度采样、方向优势、
+       * 过半页才提交、回弹动效，分页模式下还会 preventDefault 接管）。
+       * 我们那条 48px 判定与它**并行**消费同一批 touchend，阈值却完全不同：
+       * 慢拖半页它回弹、我们却硬翻；滚动模式（flow=scrolled）它明确 return 交给原生
+       * 滚动，我们又强行翻页 —— 「有时翻、有时不翻、有时翻两页」就是这么来的。
+       * 现在只留 paginator 一套，「宁可不动也不要乱翻」。 */
+      if (gestureMoved) { traceEnd("moved", { dx, dy, dt, guard: true }); return; }
       // [REword patch 2026-08-29] Phase 2 double-tap 检测
       // iOS Safari 的 dblclick 在 foliate iframe 内不稳定（容易和 mousedown 冲突），
       // 这里手动用 touchstart + 时间/距离判定模拟 dblclick。
@@ -3496,6 +3766,7 @@ import { getLogger } from "../core/logger.ts";
             try { onDblClickToggleZoom(); } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · double-tap", "debug"); }
           }
           lastTapT = 0;  // 重置（避免三连击触发两次）
+          traceEnd("double-tap", { dx, dy, dt });
           return;
         }
         // 第一次 tap：记录
@@ -3506,12 +3777,6 @@ import { getLogger } from "../core/logger.ts";
       } else {
         lastTapT = 0;  // 距离/时间超 → 重置
       }
-      // 横滑翻页（横向位移为主且超过阈值）
-      if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy)) {
-        if (dx < 0) void view.goRight();
-        else void view.goLeft();
-        return;
-      }
       // 点按：短时长 + 几乎无位移 → 分区判定
       if (dt < 350 && Math.abs(dx) < 12 && Math.abs(dy) < 12) {
         // 排除文本选区（用户可能在选词，不应翻页/切工具栏）
@@ -3519,21 +3784,35 @@ import { getLogger } from "../core/logger.ts";
         if (sel && !sel.isCollapsed) return;
         if (typeof sel?.toString === "function" && sel.toString().trim()) return;
         // 浮层或两栏开着时，任何点按先收起，不翻页也不开合（微信读书语义）
-        const anyOverlay =
-          showSettings || showSearch || showMoreMenu || showToc || showMarks ||
-          activeDrawer || showFootnote || noteEditor.visible;
-        if (topBarRevealed || bottomBarRevealed || anyOverlay) {
+        if (topBarRevealed || bottomBarRevealed || hasModalOverlay()) {
+          traceEnd("tap-dismiss", { dx, dy, dt });
           dismissChrome();
           return;
         }
-        const range = getVisibleXRange(doc);
-        if (!range) return;
-        const w = range.right - range.left;
-        if (w <= 0) return;
-        const x = c.clientX - range.left;
-        if (settings.tapZoneTurn !== false && x < w * 0.33) void view.goLeft();
-        else if (settings.tapZoneTurn !== false && x > w * 0.67) void view.goRight();
-        else if (settings.centerTapChrome === true) toggleToolbar(); // 中心开合为可选第二模式，默认关（主入口是小圆点）
+        /* 2026-12-06 用户要求：**点正文即开合上下栏**，不必再去找顶栏那个小圆点。
+         *
+         * 旧行为只在左右两个 1/3 有反应（tapZoneTurn 翻页），中间 1/3 需要额外打开
+         * centerTapChrome 才有反应，而该项默认关 ⇒ 点正文大多数位置「什么都不发生」，
+         * 唤出菜单只能点小圆点。左手持机时拇指又天然落在左侧 ⇒ 想唤菜单反而翻回上一页。
+         *
+         * 现在：tapZoneTurn 显式开启才保留左右分区翻页（默认已改为关），
+         * 其余情况一律 toggleChrome()。开合是**幂等**的（开→收、收→开），
+         * 所以「再点一次同时收起」与这里的收起分支走的是同一条链。
+         */
+        if (settings.tapZoneTurn === true) {
+          const range = getVisibleXRange(doc);
+          if (range) {
+            const w = range.right - range.left;
+            if (w > 0) {
+              const x = c.clientX - range.left;
+              if (x < w * 0.33) { traceEnd("tap-prev", { dx, dy, dt }); void view?.goLeft?.(); return; }
+              if (x > w * 0.67) { traceEnd("tap-next", { dx, dy, dt }); void view?.goRight?.(); return; }
+            }
+          }
+        }
+        // 正文点按的默认语义：开合上下栏（含浮层联动，见 toggleChrome）
+        traceEnd("tap-toggle", { dx, dy, dt });
+        toggleToolbar();
       }
     };
     trackDocListener(doc, "touchend", onTouchEnd, { passive: true });
@@ -5406,6 +5685,15 @@ import { getLogger } from "../core/logger.ts";
     showMoreMenu = false;
     if (!showSearch) toggleSearch();
   }
+  /**
+   * 2026-12-05：手机朗读入口。
+   * 手机上没有 Ctrl+T，⋯ 菜单是唯一稳定入口 —— 此前朗读在移动端等于「功能断头」。
+   * 复用 ttsTogglePlay：idle → 从选区/当前可视位置起读；playing/paused → 暂停/继续。
+   */
+  function onMoreTts() {
+    showMoreMenu = false;
+    ttsTogglePlay();
+  }
   /* ================= 2026-11-05 P0：AI 阅读助手 ================= */
 
   /** 打开助手时收起两栏（面板常驻、不需要顶栏锚点，两条浮层会抢视觉高度）。 */
@@ -6140,8 +6428,39 @@ import { getLogger } from "../core/logger.ts";
    * 那种情况下元素本来就会跟着缩，不需要再让位。 */
   $: kbInset = $viewport.keyboardOpen ? Math.max(0, $viewport.keyboardInset) : 0;
   $: kbOpen = $viewport.keyboardOpen && isMobile();
-  /** 批注卡：键盘弹起时改贴底 sheet（卡内是思源 Protyle，一进来就弹键盘） */
-  $: noteCardSheet = kbOpen;
+  /* 2026-12-06（用户否决贴底抽屉后回退）：批注卡**恒为锚定气泡**，不做任何形态切换。
+   *
+   * 原来那个 bug 不是「气泡不适合手机」，而是形态**在手指还按着的时候变了**：
+   * kbOpen 一变就把卡片从选区旁的气泡换成贴底抽屉，手指下那个盒子当场
+   * 挪走 ⇒ 浏览器把这次点击算给共同祖先 `.reader-view` ⇒ 命中「点空白」分支
+   * ⇒ 卡片被关、键盘收起（或表现为「点不动、进不去编辑」）。
+   *
+   * 所以修法是「形态恒定」而不是换一套 UI：盒子全程不动，点击自然落在卡片自己身上，
+   * `.reader-note-editor[data-dismiss-ignore]` 那条豁免才真正生效。键盘只影响重排时
+   * 要不要留下卡片（见 onRelocate 的 keepCardWhileEditing），不影响卡片定位。
+   * 桌面的四向避让（place-above/below/left/right）继续原样生效。 */
+
+  /* 2026-12-06 P0：iOS「顶页」补偿（Readest 同款）。
+   * 键盘弹起时 Safari 有时不缩视口，而是把整个布局视口往上推
+   * （visualViewport.offsetTop > 0）。锚定气泡的 top 是打开时写死的绝对值 → 会被顶出
+   * 可视区 —— 表现为「卡片只剩一半、点不到」。
+   * 这里把卡片自己滚回可视区；用 block:'nearest'，能不动就不动，
+   * 且只在 offsetTop 真的变化时执行一次，绝不与用户滚动打架。
+   * 桌面 vv.offsetTop 恒为 0 ⇒ 第一行就返回，零影响。 */
+  let lastVvOffsetTop = 0;
+  function fixIosTopOverscroll(): void {
+    const vv = (window as any)?.visualViewport;
+    const off = Math.round(vv?.offsetTop ?? 0);
+    if (off === lastVvOffsetTop) return;
+    lastVvOffsetTop = off;
+    if (off <= 0 || !noteEditor.visible || !noteEditorEl) return;
+    try { noteEditorEl.scrollIntoView({ block: "nearest" }); } catch { /* 老 WebView 不认选项对象 */ }
+  }
+  // 键盘状态一变就复查一次（keyboardInset 作为依赖显式列出，避免 $: 漏依赖）
+  $: if (noteEditor.visible) {
+    $viewport.keyboardInset;
+    queueMicrotask(fixIosTopOverscroll);
+  }
   // ⋯ 溢出菜单（紧凑顶栏专属）
   let showMoreMenu = false;
   /** 沉浸阅读：隐藏思源顶栏/侧栏/页签栏/状态栏（不动系统全屏，macOS 绿钮仍归用户） */
@@ -6236,11 +6555,60 @@ import { getLogger } from "../core/logger.ts";
    */
   let lastRelayoutAtMs = -1e9;
 
+  /* 【临时诊断 · 2026-12-05】卡片最近一次打开的时刻（闸门兜底 + 取证都要用），验完删。 */
+  let noteCardOpenedAtMs = -1e9;
+  let lastKbTraceFlag = false;
+
+  /** 【临时诊断 2026-12-05】卡片打开/关闭的来源打点；真机用「RE 阅读器：环境诊断」回读，验完删。 */
+  function traceNoteOpen(why: string): void {
+    noteCardOpenedAtMs = performance.now();
+    pushNoteTrace(`OPEN@${why} kb=${kbOpen}`);
+  }
+  function traceNoteClose(why: string): void {
+    if (!noteEditor.visible) return;
+    pushNoteTrace(
+      `CLOSE@${why} mode=${noteEditor.mode} kb=${kbOpen}` +
+      ` sinceOpen=${Math.round(performance.now() - noteCardOpenedAtMs)}`,
+    );
+  }
+
+  // 键盘信号什么时候变的（真机上 kbOpen 到底有没有跟上，靠这两行判断）
+  $: if (lastKbTraceFlag !== $viewport.keyboardOpen) {
+    const k = $viewport.keyboardOpen;
+    lastKbTraceFlag = k;
+    pushNoteTrace(`kbStore→${k} inset=${Math.round($viewport.keyboardInset)} mob=${isMobile()}`);
+  }
+
+  /**
+   * 2026-12-06 P0：批注卡编辑期间，禁止「重排回锚」抢焦点。
+   *
+   * 根因链（Android 真机现象：点批注卡输入区 → 键盘弹出 ≈0.3s 后立马回弹）：
+   *   键盘弹出 → 布局视口被压小 → window resize → scheduleReaderRelayout
+   *   → view.goTo(anchor) 回锚 → foliate paginator 的 navigation 分支对锚点节点
+   *   **无条件** node.focus()（vendor/foliate-js/paginator.js:3306-3318，
+   *   上游本意是键盘/读屏导航的可访问性）⇒ 焦点被抢进 iframe 正文
+   *   ⇒ 批注卡失焦 ⇒ 虚拟键盘立刻收起，无法输入。
+   *
+   * 12-05 的 keepCardWhileEditing 只挡住了 relocate「关卡片」，没挡 goTo「抢焦点」，
+   * 所以卡片还在、键盘却没了。这里从源头跳过回锚：
+   * 代价是编辑期间重排后的阅读位置交给 foliate 自身回锚（可能略有偏移），
+   * 换来光标与键盘不被打断；卡片关闭后的重排恢复正常回锚。
+   *
+   * 判定以「goTo 执行那一刻」的状态为准（本函数在 setTimeout 回调里调用）：
+   * 键盘还起着（kbOpen）或焦点在卡内，任一命中即跳过。
+   */
+  function shouldKeepNoteFocus(): boolean {
+    if (!noteEditor.visible) return false;
+    if (kbOpen) return true;
+    return !!(document.activeElement as HTMLElement | null)?.closest?.(".reader-note-editor");
+  }
+
   function scheduleReaderRelayout() {
     // 尺寸变化即记录：键盘压小布局视口时，foliate 自己的 ResizeObserver
     // （vendor/foliate-js/paginator.js:1536 observe(#container)）会在 200ms 防抖之前
     // 就 render→同步滚动→发 relocate，只记定时器那一刻会漏掉这一批。
     lastRelayoutAtMs = performance.now();
+    pushNoteTrace(`relayout@scheduled card=${noteEditor.visible}`);
     // 手势起始：抓取当前 CFI（仅抓一次，避免 foliate 重排期间的 relocate 污染）
     // 2026-11-20：改用 visibleCfiNow() —— lastLocation 要等翻页动画（300ms）跑完
     // 才更新，翻页后立刻进出沉浸会抓到上一页，回锚就把读者带回上一页。
@@ -6275,6 +6643,11 @@ import { getLogger } from "../core/logger.ts";
       resizeGestureCfi = null;
       if (anchor && !isPdfBook()) {
         setTimeout(() => {
+          // 2026-12-06：批注卡编辑期间不回锚（goTo 会抢焦点收键盘，见 shouldKeepNoteFocus）
+          if (shouldKeepNoteFocus()) {
+            pushNoteTrace("relayout-anchor skip: note editing");
+            return;
+          }
           try { void view?.goTo(anchor); }
           catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · scheduleReaderRelayout goTo", "debug"); }
           // 2026-11-20：回锚后再确认一次。重排是异步的（ResizeObserver →
@@ -6297,6 +6670,8 @@ import { getLogger } from "../core/logger.ts";
    */
   function verifyRelayoutAnchor(anchorCfi: string): void {
     if (!anchorCfi || isPdfBook()) return;
+    // 同 scheduleReaderRelayout：批注编辑期间不补 goTo（它会抢焦点、收键盘）
+    if (shouldKeepNoteFocus()) return;
     if (!relayoutAnchorHold || Date.now() >= relayoutAnchorHold.until) return;
     try {
       const cur: any = view?.lastLocation;
@@ -7108,10 +7483,7 @@ import { getLogger } from "../core/logger.ts";
    * 有浮层开着 → 先全部收起（含两栏）；否则开合两栏。
    */
   function toggleToolbar() {
-    if (
-      showSettings || showSearch || showMoreMenu || showToc || showMarks ||
-      activeDrawer || showFootnote || noteEditor.visible
-    ) {
+    if (hasModalOverlay()) {
       dismissChrome();
       return;
     }
@@ -7703,7 +8075,7 @@ import { getLogger } from "../core/logger.ts";
       // 同步派生本地态，避免播放条/高亮按钮与面板显示不一致
       if (key === "rate") ttsRate = Number(value) || ttsRate;
       if (key === "enableHighlight") ttsHighlightOn = value !== false;
-      void saveTtsSettings?.({ ...ttsCfg });
+      persistTts();
       // 2026-10-14 接线修复：把新配置热推给在跑的控制器。
       // 此前此分支只落盘、不 setSettings → 朗读进行中改语速/音高/音量/句间停顿/
       // 高亮/嗓音都不生效（要到下次播放才读新值），正是「设了不生效」。
@@ -8287,6 +8659,7 @@ import { getLogger } from "../core/logger.ts";
         collapseChrome();
         // 点空白关闭前先把卡内未落库的内容写回（Protyle 失焦保存有 180ms 防抖，别让这段丢了）
         if (noteEditor.visible) flushNoteEditBeforeClose();
+        traceNoteClose("parentClick-blank");
         if (noteEditor.visible) noteEditor = { ...noteEditor, visible: false, mode: "create", id: null };
       }
       // 脚注是独立瞬时浮层，与标注/工具栏无耦合：在 foliate 阅读区任意点击都视为「点击外部」，
@@ -8300,6 +8673,7 @@ import { getLogger } from "../core/logger.ts";
     collapseChrome();
     if (selToolbar.visible) closeSelToolbar();
     if (noteEditor.visible) flushNoteEditBeforeClose();
+    traceNoteClose("parentClick-other");
     if (noteEditor.visible) noteEditor = { ...noteEditor, visible: false, mode: "create", id: null };
   }
 
@@ -8660,6 +9034,8 @@ import { getLogger } from "../core/logger.ts";
   let noteFocusInHandler: (() => void) | null = null;
   let noteFocusOutHandler: (() => void) | null = null;
   let noteHostPointerHandler: ((e: MouseEvent) => void) | null = null;
+  /** 宿主 pointerup 聚焦（2026-12-06 从 mousedown 拆出：触屏只有手势完成栈的 focus 才弹键盘） */
+  let noteHostPointerUpHandler: ((e: PointerEvent) => void) | null = null;
   let noteFocusSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
   /* ============================================================
@@ -9071,7 +9447,12 @@ import { getLogger } from "../core/logger.ts";
     // 才能保证 foliate 重建 section 后每个文档都被覆盖。
     trackDocListener(doc, "contextmenu", onContentImageContextMenu as EventListener);
     // 2026-11-06 触屏时间戳：touch 之后浏览器还会补发 click，chrome 手势要据此去重
+    /* 2026-12-06 P0：合成 click 的屏蔽时间改从 **touchend** 起算。
+     * 原来的窗口从 touchstart 起算 700ms —— 只要按住超过 0.7 秒（思考一下再点），
+     * 合成 click 就落在窗口外，触屏点按会被处理两遍（touchend 一次 + click 一次）。
+     * touchend 一定晚于 touchstart，且合成 click 紧随其后，用它起算是唯一正确的锚点。 */
     trackDocListener(doc, "touchstart", (() => { lastContentTouchMs = performance.now(); }) as EventListener, true);
+    trackDocListener(doc, "touchend", (() => { lastContentTouchMs = performance.now(); }) as EventListener, true);
     // 2026-11-06 微信读书式 chrome：iframe 内的点击不会冒泡到父容器，
     // 中心点击开合上下栏、点空白收起，必须挂在内容文档上。
     trackDocListener(doc, "click", onContentChromeClick as EventListener);
@@ -10313,6 +10694,7 @@ import { getLogger } from "../core/logger.ts";
       ? positionPopupNear(rect, NOTE_CARD_W, 190)
       : { x: (readerViewEl?.clientWidth ?? window.innerWidth) / 2, y: 80, place: "below" as ToolbarPlace };
     const annStyle = ANNOTATION_STYLES[style] || { label: t("直线") };
+    traceNoteOpen("viewer-preview");
     noteEditor = {
       visible: true, x: pos.x, y: pos.y, mode: "preview",
       id: rec.id, cfi: rec.cfi,
@@ -10420,6 +10802,7 @@ import { getLogger } from "../core/logger.ts";
       ? positionPopupNear(rect, NOTE_CARD_W, 140)
       : { x: (readerViewEl?.clientWidth ?? window.innerWidth) / 2, y: 80, place: "below" as ToolbarPlace };
     const annStyle = ANNOTATION_STYLES[style] || { label: t("直线") };
+    traceNoteOpen("viewer-highlight");
     noteEditor = {
       visible: true, x: pos.x, y: pos.y, mode: "highlight",
       id: rec.id, cfi: rec.cfi,
@@ -10450,6 +10833,7 @@ import { getLogger } from "../core/logger.ts";
 
   /** 关闭统一批注浮层 */
   function closeNoteEditor() {
+    traceNoteClose("explicit-closeNoteEditor");
     noteEditor = { ...noteEditor, visible: false, mode: "create", id: null, place: "below" };
   }
 
@@ -10590,12 +10974,16 @@ import { getLogger } from "../core/logger.ts";
       if (noteHostPointerHandler) {
         try { target.removeEventListener("mousedown", noteHostPointerHandler); } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · teardownNoteProtyle", "debug"); }
       }
+      if (noteHostPointerUpHandler) {
+        try { target.removeEventListener("pointerup", noteHostPointerUpHandler); } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · teardownNoteProtyle", "debug"); }
+      }
     }
     noteKeyHandler = null;
     noteKeyTarget = null;
     noteFocusInHandler = null;
     noteFocusOutHandler = null;
     noteHostPointerHandler = null;
+    noteHostPointerUpHandler = null;
     try { noteProtyle?.destroy?.(); } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · teardownNoteProtyle", "debug"); }
     noteProtyle = null;
     noteProtyleEmpty = true;
@@ -10632,16 +11020,24 @@ import { getLogger } from "../core/logger.ts";
       noteFocusOutHandler = () => { noteProtyleFocused = false; };
       // 点在宿主留白（::before 那层是 pointer-events:none，点到的就是宿主本体）时，
       // 把焦点与光标交给编辑器 —— 否则「点了没反应、提示还在」。
+      // 2026-12-06 拆成两段：mousedown 只 preventDefault（阻止默认 blur / 清选区），
+      // focus 挪到 pointerup —— 触屏上 mousedown 栈里的 focus 弹不出虚拟键盘
+      // （iOS 只认手势完成栈；Android 上也更稳）。桌面鼠标同样走 pointerup，差别无感。
       noteHostPointerHandler = (e: MouseEvent) => {
         const target = e.target as HTMLElement | null;
         if (target?.closest(".protyle")) return;   // 点在正文里：Protyle 自己处理
         e.preventDefault();                        // 防止点到非编辑区时清掉已有选区
+      };
+      noteHostPointerUpHandler = (e: PointerEvent) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest(".protyle")) return;
         noteProtyle?.focus();
       };
       node.addEventListener("keydown", noteKeyHandler, true);
       node.addEventListener("focusin", noteFocusInHandler);
       node.addEventListener("focusout", noteFocusOutHandler);
       node.addEventListener("mousedown", noteHostPointerHandler);
+      node.addEventListener("pointerup", noteHostPointerUpHandler);
     };
     mountNow();
     return {
@@ -11658,17 +12054,38 @@ import { getLogger } from "../core/logger.ts";
   /** 最近一次内容区 touchstart（用于屏蔽触屏合成 click，防中心点按被处理两次）。 */
   let lastContentTouchMs = -1e9;
 
+  /* 2026-12-06 P0（对齐 Readest）：滑动结束 → 浏览器合成 click 的抑制表。
+   *
+   * 为什么需要「落点」而不只是「时间窗」：只看时间根本挡不住，因为触屏点按在
+   * touchend 里已经跑完一遍，紧接着的合成 click 会再跑一遍 onContentChromeClick
+   * —— 上下栏被「开 → 关」抖一次。而只看时间又可能误伤用户随后真的点一下
+   * （滑完立刻点中间是很自然的动作）。两个条件一起判才干净：
+   * 时间 ≤750ms **且** 落点距抬手位置 ≤15px（与 Readest 同参数）。
+
+   * 表只在「本段手势确实移动过」时写入 ⇒ 桌面鼠标的 click 永远不会命中它。 */
+  let swipeClickGuard: { until: number; x: number; y: number } | null = null;
+  const SWIPE_CLICK_SUPPRESS_MS = 750;
+  const SWIPE_CLICK_SLOP = 15;
+
   /**
    * 桌面中心点击开合上下栏（微信读书桌面端同款）。
    *
    * 内容在 iframe 里，父容器的 click 收不到，所以必须挂在每个内容文档上。
    * 判定：
+   *  · 刚滑完（时间窗 + 落点都在抬手处）→ 这是浏览器合成的 click，直接丢弃；
    *  · 有选区 / 刚触摸过 → 不是「点空白」，跳过；
    *  · 栏或浮层开着 → 任意位置点击都收起（链接照常由默认行为跳转，不 preventDefault）；
    *  · 全收起时 → 只有页面中央 34% 的空白区域才开栏，两侧点击保持纯阅读。
    */
   function onContentChromeClick(e: MouseEvent): void {
     if (e.isTrusted === false) return;
+    // 滑动收尾的合成 click：落在抬手处才算（详见 swipeClickGuard 声明处的注释）
+    if (
+      swipeClickGuard &&
+      performance.now() < swipeClickGuard.until &&
+      Math.abs(e.clientX - swipeClickGuard.x) <= SWIPE_CLICK_SLOP &&
+      Math.abs(e.clientY - swipeClickGuard.y) <= SWIPE_CLICK_SLOP
+    ) return;
     if (performance.now() - lastContentTouchMs < 700) return;
     const doc = e.currentTarget as Document;
     try {
@@ -11677,10 +12094,7 @@ import { getLogger } from "../core/logger.ts";
       if (sel && typeof sel.toString === "function" && sel.toString().trim()) return;
     } catch { /* 跨 iframe 取选区失败时按无选区处理 */ }
 
-    const anyOverlay =
-      showSettings || showSearch || showMoreMenu || showToc || showMarks ||
-      activeDrawer || showFootnote || noteEditor.visible;
-    if (topBarRevealed || bottomBarRevealed || anyOverlay) {
+    if (topBarRevealed || bottomBarRevealed || hasModalOverlay()) {
       dismissChrome();
       return;
     }
@@ -11735,10 +12149,9 @@ import { getLogger } from "../core/logger.ts";
     suppressNextCreateToolbar = false;
     // 早退 gate 必须把「瞬时浮层」也算进来：只查工具栏/批注卡的话，
     // 抽屉单独开着时这条路径根本走不到下面的判定（正是上面那个 bug 的一半）。
-    const anyTransient =
-      showToc || showMarks || showSearch || showFootnote || !!activeDrawer ||
-      dictPopup.visible || imgView.open;
-    if (!selToolbar.visible && !noteEditor.visible && !anyTransient) return;
+    // 2026-12-06 P1：改问统一判定（含模态浮层 + 划词工具栏 + 词典气泡 + 灯箱），
+    // 新增浮层时这里不用再补一遍。
+    if (!hasAnyOverlay()) return;
     const t = e.target as HTMLElement | null;
     const isAnnotationTarget = !!(
       t?.closest?.("foliate-highlight") || (t as any)?.closest?.("[data-annotation]") ||
@@ -11760,6 +12173,7 @@ import { getLogger } from "../core/logger.ts";
     closeAllPopovers();
     if (selToolbar.visible) closeSelToolbar();
     if (noteEditor.visible) flushNoteEditBeforeClose();
+    traceNoteClose("frameClick-blank");
     if (noteEditor.visible) noteEditor = { ...noteEditor, visible: false, mode: "create", id: null };
   }
   // 2026-09-05（性能）：selectionchange 在拖动/输入光标移动时会高频触发，
@@ -12298,11 +12712,40 @@ import { getLogger } from "../core/logger.ts";
     // 链路：软键盘压小布局视口 → iframe 变矮 → paginator 自己的 ResizeObserver → render()
     //      → 同步滚动 → relocate。重排里那次同步滚动把 lastContentScrollMs 刷新了，
     //      旧判据（scrollDt > 800 视为「没真滚动」）当场失效 ⇒ 卡片被判成「用户翻页了」。
-    // 保留它的代价是零：键盘弹起时卡片已是贴底 sheet（noteCardSheet = kbOpen），坐标不吃选区；
-    // 而 create 态一收就把刚打的笔记丢了（flushNoteEditBeforeClose 只处理已有批注的 preview 态）。
-    // 900ms 窗口是留给「键盘收起」那一侧：那时 kbOpen 已变 false，但重排同样会再来一次 relocate。
-    const kbRelayout = isMobile() && noteEditor.visible && (kbOpen || performance.now() - lastRelayoutAtMs < 900);
-    if (siyuanShiftMode || kbRelayout || (scrollDt > 800 && typingInNote)) {
+    // 保留它的代价是零：手机上的卡片是锚定气泡，坐标在打开那一刻就写死、relocate 不重算，
+    // 留着不会错位；而 create 态一收就把刚打的笔记丢了（flushNoteEditBeforeClose 只处理已有批注的 preview 态）。
+    // 上一版只认「isMobile + kbOpen + 重排后 900ms」，真机仍然复现 ⇒ 三条信号改成任一命中即判
+    // 「重排噪音」，不再把结论押在某一个检测于安卓/鸿蒙 WebView 上也成立：
+    //   kbOpen            —— 键盘还起着（视口相减，或「触屏 + 可编辑聚焦」兜底）
+    //   sinceRelayout<1400 —— 刚被 resize 触发过重排；也覆盖「键盘收起」那一侧（那时 kbOpen 已回落）
+    //   sinceOpen<1600     —— 卡片刚打开；没有人能在半秒内既选完字又翻一页
+    const sinceRelayout = performance.now() - lastRelayoutAtMs;
+    const sinceOpen = performance.now() - noteCardOpenedAtMs;
+    const kbRelayout = noteEditor.visible && (kbOpen || (isTouchDevice() && (sinceRelayout < 1400 || sinceOpen < 1600)));
+    /* 2026-12-06：**手机上的锚定气泡在「用户正在卡里写」期间不许被 relocate 收掉。**
+     *
+     * 真机实测（390×844）取证链路：
+     *   OPEN@create → 点输入区 → Protyle 初始化改变布局 → foliate 重排 → relocate
+     *   → gate=收（open=2627ms 已超 sinceOpen 的 1600 窗口，kb 未弹）→ CLOSE@relocate
+     * 用户看到的就是「点进批注框，卡片自己没了，再点也进不去」。
+     *
+     * 这里**不换形态、不动坐标**（气泡仍钉在打开时的选区旁），只决定"要不要留着"：
+     * 键盘起着 / 刚重排过 / 刚打开 4 秒内 / 焦点在卡里 —— 任一命中都视为重排噪音，留。
+     * 都不是（无键盘、非刚打开、没焦点）的那次 relocate 才当作用户真翻页，照旧收起，
+     * 避免卡片停在上一页的位置上指着一段已经翻走的文字。
+     * 桌面不加任何豁免（isMobile 限定），行为与之前完全一致。 */
+    const keepCardWhileEditing =
+      noteEditor.visible && isMobile() &&
+      (kbRelayout || sinceOpen < 4000 || typingInNote);
+    // 【临时诊断】卡片开着时的每一条 relocate 都记下闸门输入，真机用「环境诊断」命令回读
+    if (noteEditor.visible) {
+      pushNoteTrace(
+        `relocate mode=${noteEditor.mode} gate=${keepCardWhileEditing ? "留" : kbRelayout ? "保" : "收"} kb=${kbOpen} store=${$viewport.keyboardOpen}` +
+          ` mob=${isMobile()} touch=${isTouchDevice()} relayout=${Math.round(sinceRelayout)} open=${Math.round(sinceOpen)}` +
+          ` scrollDt=${Math.round(scrollDt)} typing=${typingInNote} shift=${siyuanShiftMode}`,
+      );
+    }
+    if (siyuanShiftMode || kbRelayout || keepCardWhileEditing || (scrollDt > 800 && typingInNote)) {
       if (annotationsDirty) {
         redrawBookAnnotations();
         if (annStore && bookId && view) annotationsDirty = false;
@@ -12327,6 +12770,7 @@ import { getLogger } from "../core/logger.ts";
         replay();
       }
       if (noteEditor.visible) flushNoteEditBeforeClose();
+      traceNoteClose("relocate-continuation");
       if (noteEditor.visible) noteEditor = { ...noteEditor, visible: false, mode: "create", id: null, place: "below" };
       if (showFootnote) closeFootnote();
       if (dictPopup.visible) dictPopup = { ...dictPopup, visible: false };
@@ -12341,6 +12785,7 @@ import { getLogger } from "../core/logger.ts";
     // 2026-10-14 P2：翻页/位置变化时手柄立即消失（工具栏走 140ms 收起动画，手柄钉在旧坐标会脱节）。
     if (selHandles.visible) selHandles = { ...selHandles, visible: false };
     if (noteEditor.visible) flushNoteEditBeforeClose();
+    traceNoteClose("relocate");
     if (noteEditor.visible) noteEditor = { ...noteEditor, visible: false, mode: "create", id: null, place: "below" };
     if (showFootnote) closeFootnote();
     if (dictPopup.visible) dictPopup = { ...dictPopup, visible: false };
@@ -13320,6 +13765,7 @@ import { getLogger } from "../core/logger.ts";
       : { x: (readerViewEl?.clientWidth ?? window.innerWidth) / 2, y: 80, place: "below" as ToolbarPlace };
     const pure = isPureHighlight(stored);
     const annStyle = ANNOTATION_STYLES[style] || { label: t("直线") };
+    traceNoteOpen("editFromRecord");
     noteEditor = {
       visible: true, x: pos.x, y: pos.y, mode: "create",
       id: stored.id, cfi,
@@ -13380,6 +13826,7 @@ import { getLogger } from "../core/logger.ts";
       const pos = positionPopupNear(lastSelRect, NOTE_CARD_W, 190);
       ex = pos.x; ey = pos.y; place = pos.place;
     }
+    traceNoteOpen("create");
     noteEditor = {
       visible: true,
       x: ex,
@@ -13529,6 +13976,7 @@ import { getLogger } from "../core/logger.ts";
         await addReaderAnnotation({ id, cfi, color, style, note: noteVal });
         annByValue.set(cfi, { id, cfi, color });
       }
+      traceNoteClose("save-update");
       noteEditor = { ...noteEditor, visible: false, mode: "create", id: null };
       closeSelToolbar();
       toast(t("已更新批注"));
@@ -13553,6 +14001,7 @@ import { getLogger } from "../core/logger.ts";
     } else {
       // 空笔记落成纯高亮（不虚标为「批注」）；type 与 note 实际内容保持一致
       await saveHighlight(cfi, text, style, color, noteVal, group, noteVal ? "annotate" : "highlight");
+      traceNoteClose("save-new");
       noteEditor = { ...noteEditor, visible: false, mode: "create", id: null };
       closeSelToolbar();
       toast(t("已保存批注"));
@@ -13562,6 +14011,7 @@ import { getLogger } from "../core/logger.ts";
 
   // 批注浮层：取消
   function onNoteCancel() {
+    traceNoteClose("cancel");
     noteEditor = { ...noteEditor, visible: false, mode: "create", id: null };
     closeSelToolbar();
   }
@@ -13739,8 +14189,7 @@ import { getLogger } from "../core/logger.ts";
     // enableHighlight/highlightStyle/highlightColor/autoPage/sleepTimerMin）。
     // 用 DEFAULT_REWORD_TTS 兜底合并，保证 Controller 拿到完整字段，
     // 否则 enableHighlight / autoPage / 睡眠定时等会全部失效。
-    const raw = (getTtsSettings?.() as Partial<RewordTtsSettings> | null) || null;
-    const s: RewordTtsSettings = { ...DEFAULT_REWORD_TTS, ...(raw || {}) };
+    const s = resolveTts();
     s.rate = ttsRate;
     return s;
   }
@@ -13821,7 +14270,7 @@ import { getLogger } from "../core/logger.ts";
     if (rateSaveTimer) clearTimeout(rateSaveTimer);
     rateSaveTimer = setTimeout(() => {
       rateSaveTimer = null;
-      void saveTtsSettings?.({ ...ttsCfg });
+      persistTts();
     }, 400);
   }
   function ttsToggleHighlight() {
@@ -13830,7 +14279,7 @@ import { getLogger } from "../core/logger.ts";
     s.enableHighlight = !s.enableHighlight;
     ttsHighlightOn = s.enableHighlight;
     ttsController?.setSettings(s);
-    void saveTtsSettings?.(s);
+    persistTts(s);
   }
   /** 一键收词：提取当前句英文单词，去重后加入生词本（跳过已存在项） */
   function ttsCollectWords() {
@@ -13861,17 +14310,17 @@ import { getLogger } from "../core/logger.ts";
   // 2026-08-28：朗读设置面板（14 项）处理函数
   // ============================================================
   function syncTtsCfg() {
-    // 与 ttsSettingsNow 保持同样的缺字段合并策略（Plugin 端只存子集）
-    const raw = (getTtsSettings?.() as Partial<RewordTtsSettings> | null) || null;
-    const s: RewordTtsSettings = { ...DEFAULT_REWORD_TTS, ...(raw || {}) };
+    // 合并策略统一走 resolveTts（DEFAULT 兜底 + 本机覆盖层），与 ttsSettingsNow 同源
+    const s = resolveTts();
     ttsCfg = { ...s };
     ttsRate = s.rate;
     ttsHighlightOn = s.enableHighlight;
+    ttsScopeDevice = isTtsDeviceScoped();
     loadTtsVoices(); // 打开设置面板时刷新本机可用嗓音列表
   }
   function saveTtsCfg() {
     ttsCfg = { ...ttsCfg };
-    void saveTtsSettings?.({ ...ttsCfg });
+    persistTts(ttsCfg);
     ttsController?.setSettings({ ...ttsCfg });
   }
   function setTtsField<K extends keyof RewordTtsSettings>(k: K, v: RewordTtsSettings[K]) {
@@ -13888,7 +14337,7 @@ import { getLogger } from "../core/logger.ts";
     if (rateSaveTimer) clearTimeout(rateSaveTimer);
     rateSaveTimer = setTimeout(() => {
       rateSaveTimer = null;
-      void saveTtsSettings?.({ ...ttsCfg });
+      persistTts();
     }, 400);
   }
   function onTtsPitch(e: Event) { setTtsField("pitch", parseFloat((e.currentTarget as HTMLInputElement).value)); }
@@ -16651,6 +17100,9 @@ import { getLogger } from "../core/logger.ts";
         <span>✦ {t("阅读助手")}</span>
         {#if aiOverlay}<span class="reader-more-item-state">{showAiPanel ? t("开") : t("关")}</span>{/if}
       </button>
+      <button class="reader-more-item" role="menuitem" on:click={onMoreTts}>
+        <span>🔊 {t("朗读")}</span>
+      </button>
       <button class="reader-more-item" role="menuitem" on:click={onMoreSettings}>
         <span>⚙ {t("设置")}</span>
       </button>
@@ -16994,8 +17446,26 @@ import { getLogger } from "../core/logger.ts";
   </div>
   {/if}
 
-  <!-- 2026-08-28：连续朗读控制条（参考 Readest 朗读体验） -->
+  <!-- 2026-08-28：连续朗读控制条（参考 Readest 朗读体验）
+       2026-12-05 移动端：桌面 9 个控件在 390px 里只能横向滚动，等于「一半功能藏在屏幕外」。
+       手机压成「上一句 / 播放 / 下一句 · 句进度 · ⋯」五项，语速/引擎/发音人/高亮/定时
+       全部收进 ⋯ 上滑面板（见下方 reader-tts-sheet）。 -->
   {#if showTtsBar}
+  {#if isCompactToolbar}
+  <div class="reader-tts-bar reader-tts-mini" data-dismiss-ignore>
+    <button class="reader-btn reader-tts-btn" title={t("上一句")} on:click={ttsPrev}><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.prevSentence}</svg></button>
+    <button class="reader-btn reader-tts-btn reader-tts-play" title={t("播放/暂停")} on:click={ttsTogglePlay}>
+      <svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ttsState === "playing" ? ICONS.pause : ICONS.play}</svg>
+    </button>
+    <button class="reader-btn reader-tts-btn" title={t("下一句")} on:click={ttsNext}><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.nextSentence}</svg></button>
+    <span class="reader-tts-sep" aria-hidden="true"></span>
+    <span class="reader-tts-count">{ttsProgress.total ? ttsProgress.index + 1 : 0}/{ttsProgress.total}</span>
+    <span class="reader-tts-sep" aria-hidden="true"></span>
+    <button class="reader-btn reader-tts-btn reader-tts-more" title={t("朗读设置")} on:click={openTtsSheet}>
+      <svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><circle cx="6" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18" cy="12" r="1.7"/></svg>
+    </button>
+  </div>
+  {:else}
   <div class="reader-tts-bar">
     <button class="reader-btn reader-tts-btn" title={t("上一句")} on:click={ttsPrev}><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.prevSentence}</svg></button>
     <button class="reader-btn reader-tts-btn reader-tts-play" title={t("播放/暂停（Space）")} on:click={ttsTogglePlay}>
@@ -17014,6 +17484,121 @@ import { getLogger } from "../core/logger.ts";
     </div>
     <button class="reader-btn reader-tts-btn" class:reader-btn-active={ttsHighlightOn} title={t("句子高亮跟随")} on:click={ttsToggleHighlight}>{t("高亮")}</button>
     <button class="reader-btn reader-tts-btn" title={t("收藏本句生词到生词本")} on:click={ttsCollectWords}>{t("收词")}</button>
+  </div>
+  {/if}
+  {/if}
+
+  <!-- 2026-12-05 移动端朗读面板：朗读条 ⋯ 弹出的上滑面板。
+       为什么不在手机上调 SettingsDialog：那是桌面弹窗形态（左侧 Tab + 右侧长表），
+       在 390px 里要穿三层才摸到「英文发音人」。这里只留朗读真正会改的 6 项，
+       并把「所有设备 / 仅这台设备」放在第一行 —— 它是这台手机最容易踩的坑。 -->
+  {#if showTtsSheet}
+  <div class="reader-tts-mask" data-dismiss-ignore on:click={closeTtsSheet} aria-hidden="true"></div>
+  <div class="reader-tts-sheet" data-dismiss-ignore role="dialog" aria-label={t("朗读")}>
+    <div class="reader-tts-grab" aria-hidden="true"></div>
+
+    {#if ttsSheetView === "main"}
+      <div class="reader-tts-sheet-head">
+        <span class="reader-tts-sheet-title">{t("朗读")}</span>
+        <button class="reader-btn reader-tts-x" title={t("关闭")} on:click={closeTtsSheet}>✕</button>
+      </div>
+
+      <div class="reader-tts-seg" role="tablist" aria-label={t("配置范围")}>
+        <button role="tab" aria-selected={!ttsScopeDevice} class:on={!ttsScopeDevice} on:click={() => setTtsScopeDevice(false)}>{t("所有设备")}</button>
+        <button role="tab" aria-selected={ttsScopeDevice} class:on={ttsScopeDevice} on:click={() => setTtsScopeDevice(true)}>{t("仅这台设备")}</button>
+      </div>
+      <p class="reader-tts-scopehint">
+        {#if ttsScopeDevice}
+          {t("发音人与引擎只保存在这台设备，不参与同步；语速与高亮仍在所有设备之间同步。")}
+        {:else}
+          {t("语速、高亮、粒度在所有设备之间同步；发音人由系统提供，各设备各不相同。")}
+        {/if}
+      </p>
+
+      <div class="reader-tts-rows">
+        <div class="reader-tts-row">
+          <span class="reader-tts-row-label">{t("语速")}</span>
+          <input class="reader-tts-range" type="range" min="0.5" max="3" step="0.1" value={ttsRate} on:input={onTtsRateInput} aria-label={t("语速")} />
+          <span class="reader-tts-row-val">{ttsRate.toFixed(1)}×</span>
+        </div>
+
+        <div class="reader-tts-row">
+          <span class="reader-tts-row-label">{t("语音引擎")}</span>
+          <select class="reader-tts-select" value={ttsCfg.engine} on:change={onTtsEngine} aria-label={t("语音引擎")}>
+            {#each ttsEngineOptions as o (o.value)}
+              <option value={o.value}>{o.label}</option>
+            {/each}
+          </select>
+          {#if ttsScopeDevice}<span class="reader-tts-badge">{t("本机")}</span>{/if}
+        </div>
+
+        <button class="reader-tts-row reader-tts-row-tap" on:click={() => openVoicePicker("en")}>
+          <span class="reader-tts-row-label">{t("英文发音人")}</span>
+          <span class="reader-tts-row-val">{voiceLabelNow("en")}</span>
+          {#if ttsScopeDevice}<span class="reader-tts-badge">{t("本机")}</span>{/if}
+          <span class="reader-tts-chev" aria-hidden="true">›</span>
+        </button>
+
+        <button class="reader-tts-row reader-tts-row-tap" on:click={() => openVoicePicker("zh")}>
+          <span class="reader-tts-row-label">{t("中文发音人")}</span>
+          <span class="reader-tts-row-val">{voiceLabelNow("zh")}</span>
+          {#if ttsScopeDevice}<span class="reader-tts-badge">{t("本机")}</span>{/if}
+          <span class="reader-tts-chev" aria-hidden="true">›</span>
+        </button>
+
+        <div class="reader-tts-row">
+          <span class="reader-tts-row-label">{t("句高亮")}</span>
+          <button class="reader-tts-sw" class:on={ttsHighlightOn} on:click={ttsToggleHighlight} aria-label={t("句高亮")} aria-pressed={ttsHighlightOn}></button>
+        </div>
+
+        <div class="reader-tts-row">
+          <span class="reader-tts-row-label">{t("睡眠定时")}</span>
+          <div class="reader-tts-chips">
+            {#each [0, 15, 30, 60] as m (m)}
+              <button class="reader-tts-chip" class:on={ttsCfg.sleepTimerMin === m} on:click={() => setTtsField("sleepTimerMin", m)}>{m === 0 ? t("关") : `${m}${t("分")}`}</button>
+            {/each}
+          </div>
+        </div>
+      </div>
+
+      <div class="reader-tts-sheet-foot">
+        <button class="reader-tts-stop" on:click={() => { ttsStop(); closeTtsSheet(); }}>{t("停止朗读")}</button>
+      </div>
+
+    {:else}
+      <div class="reader-tts-sheet-head">
+        <button class="reader-btn reader-tts-back" title={t("返回")} on:click={() => (ttsSheetView = "main")}><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.chevronLeft}</svg></button>
+        <span class="reader-tts-sheet-title">{ttsVoiceLang === "en" ? t("英文发音人") : t("中文发音人")}</span>
+        <button class="reader-btn reader-tts-x" title={t("关闭")} on:click={closeTtsSheet}>✕</button>
+      </div>
+
+      {#if ttsPickerState === "loading"}
+        <div class="reader-tts-vstate">
+          <span class="reader-tts-spin" aria-hidden="true"></span>
+          <p class="reader-tts-vt">{t("正在读取本机嗓音…")}</p>
+          <p class="reader-tts-vd">{t("系统嗓音列表有时要等一次触屏之后才有值")}</p>
+        </div>
+      {:else if ttsPickerState === "empty"}
+        <div class="reader-tts-vstate">
+          <p class="reader-tts-vt">{t("这台设备没有报告可用的嗓音")}</p>
+          <p class="reader-tts-vd">{t("可能只装了中文嗓音，或列表还没加载完。可以重新读取，或改用在线合成。")}</p>
+          <button class="reader-tts-retry" on:click={retryVoicePicker}>{t("重新读取")}</button>
+        </div>
+      {:else}
+        <div class="reader-tts-vlist">
+          <button class="reader-tts-vitem" class:sel={!voiceUriNow(ttsVoiceLang)} on:click={() => pickTtsVoice("")}>
+            <span class="reader-tts-vnm">{t("系统默认（推荐）")}</span>
+            <span class="reader-tts-vlg">{t("按语种挑")}</span>
+          </button>
+          {#each ttsPickerVoices as v (v.value)}
+            <button class="reader-tts-vitem" class:sel={voiceUriNow(ttsVoiceLang) === v.value} on:click={() => pickTtsVoice(v.value)}>
+              <span class="reader-tts-vnm">{v.label}</span>
+              <span class="reader-tts-vlg">{v.lang}{v.local ? "" : ` · ${t("需联网")}`}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+    {/if}
   </div>
   {/if}
 
@@ -17280,9 +17865,8 @@ import { getLogger } from "../core/logger.ts";
       class:place-left={noteEditor.place==='left'}
       class:place-right={noteEditor.place==='right'}
       class:measuring={!noteCardBox.ready}
-      class:kb-sheet={noteCardSheet}
       bind:this={noteEditorEl}
-      style={noteCardSheet ? "" : `left:${noteCardBox.left}px;top:${noteCardBox.top}px`}
+      style={`left:${noteCardBox.left}px;top:${noteCardBox.top}px`}
       on:click={onNoteCardClick}
       on:focusout={onNoteFocusOut}
     >
@@ -18829,24 +19413,6 @@ import { getLogger } from "../core/logger.ts";
   }
   /* 首帧量尺寸前隐身，避免卡片先在预估位置闪一下再跳 */
   .reader-note-editor.measuring { visibility: hidden; }
-  /* 2026-11-19 P1-2：键盘弹起 → 改贴底 sheet。
-     卡内是思源 Protyle，一聚焦就弹键盘；继续按选区锚定会整张卡被埋进键盘里，
-     用户在写着字却看不见自己写的东西。这里钉在键盘上沿，并把小三角藏掉
-     （贴底形态没有锚点语义）。
-     ⚠️ 只改 left/right/top/bottom，**不能引入 transform**（见上方 Protyle 说明）。 */
-  .reader-note-editor.kb-sheet {
-    left: 8px;
-    right: 8px;
-    top: auto;
-    bottom: calc(var(--re-kb, 0px) + 8px);
-    width: auto;
-    max-width: none;
-    max-height: min(56vh, 420px);
-    max-height: min(56dvh, 420px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
-  .reader-note-editor.kb-sheet::after { display: none; }
   /* 小三角指向选中文本，颜色与卡片底同源（--rwd-pop-bg），
      否则白天/夜间两套底色下都会出现「三角与卡片不同色」的错位。 */
   .reader-note-editor::after {
@@ -22188,6 +22754,376 @@ import { getLogger } from "../core/logger.ts";
   }
   .reader-tts-rate input[type="range"] {
     width: 84px;
+  }
+  /* ================================================================
+   * 2026-12-05 移动端朗读
+   * ----------------------------------------------------------------
+   * 1) `.reader-tts-mini`：桌面 9 个控件横排，手机只能横向滚动 → 压成五段胶囊。
+   *    胶囊用 align-self:center + width:auto（不占满行），正文可点区域不变窄。
+   * 2) `.reader-tts-sheet`：朗读条 ⋯ 的上滑面板。用 position:fixed 而不是
+   *    absolute —— 阅读器容器在手机上带 transform/overflow，absolute 会被裁。
+   * 3) 动效纯 CSS（translateY + opacity），遵守 prefers-reduced-motion。
+   * ================================================================ */
+  .reader-tts-mini {
+    /* 2026-12-05 真机修复：底栏是 position:absolute + z-index:5，朗读条若留在
+       flex 流里会正好落在它的盒子内（实测 786–834 vs 底栏 778–836）→ 被整只盖住，
+       用户看到「点了朗读什么都没出现」。改成脱离文档流的悬浮胶囊，
+       钉在底栏上方（58px 栏高 + 8px 呼吸 + 安全区）。 */
+    position: absolute;
+    left: 50%;
+    bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+    transform: translateX(-50%);
+    z-index: 6;
+    width: auto;
+    max-width: calc(100% - 20px);
+    padding: 5px 8px;
+    gap: 2px;
+    border-radius: 999px;
+    background: var(--b3-theme-surface, var(--b3-theme-background, #fff));
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.14), 0 0 0 0.5px var(--b3-border-color, rgba(0, 0, 0, 0.08));
+    overflow: visible;
+  }
+  .reader-tts-mini .reader-tts-play {
+    width: 38px;
+    height: 38px;
+    border-radius: 999px;
+    background: var(--b3-theme-primary, #378add);
+    color: var(--b3-theme-on-primary, #fff);
+  }
+  .reader-tts-mini .reader-tts-play .reader-ic {
+    color: inherit;
+  }
+  .reader-tts-sep {
+    width: 1px;
+    height: 16px;
+    margin: 0 4px;
+    background: var(--b3-border-color, rgba(0, 0, 0, 0.1));
+  }
+  .reader-tts-count {
+    min-width: 42px;
+    text-align: center;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--b3-theme-on-surface-light, #888);
+  }
+  .reader-tts-more {
+    color: var(--b3-theme-on-surface, #555);
+  }
+
+  .reader-tts-mask {
+    position: fixed;
+    inset: 0;
+    z-index: 69;
+    background: rgba(0, 0, 0, 0.48);
+    animation: reader-tts-fade 160ms ease-out;
+  }
+  .reader-tts-sheet {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 70;
+    display: flex;
+    flex-direction: column;
+    max-height: 82vh;
+    max-height: 82dvh;
+    padding: 6px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+    border-radius: 18px 18px 0 0;
+    background: var(--b3-theme-background, #fff);
+    box-shadow: 0 -12px 40px rgba(0, 0, 0, 0.22);
+    animation: reader-tts-up 220ms cubic-bezier(0.24, 0.7, 0.32, 1);
+  }
+  .reader-tts-grab {
+    width: 34px;
+    height: 4px;
+    margin: 0 auto 8px;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--b3-theme-on-background, #000) 18%, transparent);
+  }
+  .reader-tts-sheet-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 0 10px;
+  }
+  .reader-tts-sheet-title {
+    flex: 1;
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .reader-tts-x,
+  .reader-tts-back {
+    width: 28px;
+    height: 28px;
+    font-size: 13px;
+    color: var(--b3-theme-on-surface-light, #888);
+  }
+  .reader-tts-back {
+    margin-left: -6px;
+  }
+  .reader-tts-seg {
+    display: flex;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--b3-theme-on-background, #000) 6%, transparent);
+  }
+  .reader-tts-seg button {
+    flex: 1;
+    padding: 8px 0;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--b3-theme-on-surface-light, #888);
+    font: inherit;
+    font-size: 13px;
+    transition: background 0.18s ease, color 0.18s ease;
+  }
+  /* 2026-12-05 真机比对：原先用 --b3-theme-surface 做选中底，暗色主题下
+     surface 与 background 几乎同色，两段看起来一模一样（分不清现在选的是哪个）。
+     改用主色淡底 + 主色字 + 600：亮/暗两边都能一眼看出，且与「本机」徽标同色系。 */
+  .reader-tts-seg button.on {
+    background: color-mix(in srgb, var(--b3-theme-primary, #378add) 16%, transparent);
+    color: var(--b3-theme-primary, #378add);
+    font-weight: 600;
+    box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--b3-theme-primary, #378add) 26%, transparent);
+  }
+  .reader-tts-scopehint {
+    margin: 8px 2px 4px;
+    font-size: 11.5px;
+    line-height: 1.6;
+    color: var(--b3-theme-on-surface-light, #888);
+  }
+  .reader-tts-rows {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .reader-tts-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 46px;
+    padding: 2px 0;
+    border: 0;
+    border-bottom: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.08));
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+  }
+  .reader-tts-row:last-child {
+    border-bottom: 0;
+  }
+  .reader-tts-row-tap:active {
+    background: color-mix(in srgb, var(--b3-theme-on-background, #000) 4%, transparent);
+  }
+  .reader-tts-row-label {
+    flex: 1;
+    min-width: 0;
+    font-size: 14.5px;
+  }
+  .reader-tts-row-val {
+    max-width: 48%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+    color: var(--b3-theme-on-surface-light, #888);
+  }
+  .reader-tts-chev {
+    color: var(--b3-theme-on-surface-light, #888);
+    opacity: 0.6;
+    font-size: 15px;
+  }
+  .reader-tts-badge {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--b3-theme-primary, #378add) 14%, transparent);
+    color: var(--b3-theme-primary, #378add);
+    font-size: 10px;
+    line-height: 1.4;
+  }
+  .reader-tts-range {
+    flex: 1;
+    max-width: 150px;
+  }
+  .reader-tts-select {
+    max-width: 55%;
+    padding: 6px 2px;
+    border: 0;
+    background: transparent;
+    color: var(--b3-theme-primary, #378add);
+    font: inherit;
+    font-size: 13px;
+    text-align: right;
+  }
+  .reader-tts-sw {
+    position: relative;
+    flex-shrink: 0;
+    width: 44px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--b3-theme-on-background, #000) 14%, transparent);
+    transition: background 0.18s ease;
+  }
+  .reader-tts-sw::after {
+    content: "";
+    position: absolute;
+    top: 2.5px;
+    left: 2.5px;
+    width: 21px;
+    height: 21px;
+    border-radius: 99px;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+    transition: transform 0.18s cubic-bezier(0.3, 0.7, 0.4, 1);
+  }
+  .reader-tts-sw.on {
+    background: var(--b3-theme-primary, #378add);
+  }
+  .reader-tts-sw.on::after {
+    transform: translateX(18px);
+  }
+  .reader-tts-chips {
+    display: flex;
+    gap: 6px;
+  }
+  .reader-tts-chip {
+    padding: 5px 9px;
+    border: 0;
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--b3-theme-on-background, #000) 6%, transparent);
+    color: inherit;
+    font: inherit;
+    font-size: 12.5px;
+  }
+  .reader-tts-chip.on {
+    background: var(--b3-theme-primary, #378add);
+    color: var(--b3-theme-on-primary, #fff);
+  }
+  .reader-tts-sheet-foot {
+    flex-shrink: 0;
+    padding-top: 10px;
+  }
+  .reader-tts-stop {
+    width: 100%;
+    height: 44px;
+    border: 0;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--b3-theme-error, #d23f31) 12%, transparent);
+    color: var(--b3-theme-error, #d23f31);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .reader-tts-vlist {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 2px 0 6px;
+  }
+  .reader-tts-vitem {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 52px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+  }
+  .reader-tts-vitem.sel {
+    background: color-mix(in srgb, var(--b3-theme-primary, #378add) 10%, transparent);
+  }
+  .reader-tts-vitem.sel .reader-tts-vnm {
+    color: var(--b3-theme-primary, #378add);
+    font-weight: 600;
+  }
+  .reader-tts-vnm {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 14px;
+  }
+  .reader-tts-vlg {
+    flex-shrink: 0;
+    font-size: 11.5px;
+    color: var(--b3-theme-on-surface-light, #888);
+  }
+  .reader-tts-vstate {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 28px 20px 36px;
+    text-align: center;
+  }
+  .reader-tts-vt {
+    margin: 0;
+    font-size: 14px;
+  }
+  .reader-tts-vd {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.65;
+    color: var(--b3-theme-on-surface-light, #888);
+  }
+  .reader-tts-retry {
+    margin-top: 6px;
+    padding: 9px 18px;
+    border: 0;
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--b3-theme-on-background, #000) 7%, transparent);
+    color: inherit;
+    font: inherit;
+    font-size: 13.5px;
+  }
+  .reader-tts-spin {
+    width: 24px;
+    height: 24px;
+    border-radius: 99px;
+    border: 2.5px solid color-mix(in srgb, var(--b3-theme-on-background, #000) 12%, transparent);
+    border-top-color: color-mix(in srgb, var(--b3-theme-on-background, #000) 46%, transparent);
+    animation: reader-tts-sp 0.8s linear infinite;
+  }
+  @keyframes reader-tts-fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes reader-tts-up {
+    from { transform: translateY(100%); }
+    to { transform: translateY(0); }
+  }
+  @keyframes reader-tts-sp {
+    to { transform: rotate(360deg); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .reader-tts-mask,
+    .reader-tts-sheet,
+    .reader-tts-spin {
+      animation: none;
+    }
+    .reader-tts-seg button,
+    .reader-tts-sw,
+    .reader-tts-sw::after {
+      transition: none;
+    }
   }
   .reader-progress-wrap {
     flex: 1;

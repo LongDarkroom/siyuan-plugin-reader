@@ -1418,3 +1418,152 @@ export function systemVoiceOptions(voices: SystemVoiceInfo[]): { value: string; 
 export function hasOfflineEnhancedVoice(voices: SystemVoiceInfo[]): boolean {
   return voices.some((v) => v.local && v.quality !== "standard");
 }
+
+/* ============================================================
+ * 2026-12-05：朗读配置的「设备覆盖层」
+ * ------------------------------------------------------------
+ * 问题：reword-tts.json 存在 storage/petal/ 下，**参与思源同步**，桌面与手机共用
+ * 一份。但 preferVoiceURI* 是设备专有的 —— 桌面挑的 "Tingting" 在手机上压根不存在，
+ * 引擎会静默回退到别的嗓音（或干脆不出声），用户看到的是「点朗读没反应」。
+ *
+ * 做法：把「用哪台设备出声」从共享配置里剥出来，存本机 localStorage。
+ *   共享基线（同步）  rate / pitch / volume / 高亮 / 粒度 / 停顿 / 自动翻页 / 睡眠 / 密钥
+ *   设备覆盖（本机）  engine / preferVoiceURIZh / preferVoiceURIEn / iflytekVoice
+ * 读：resolveTtsSettings() 叠覆盖层；写：withSharedDeviceFields() 把共享原值还回去。
+ *
+ * 迁移：老用户的共享文件里带着 engine/发音人 → 首次在手机上读取时用它们播种本机
+ * 覆盖，不丢设置。播种后共享里那 4 个键只是历史残留，读取时被覆盖层盖住。
+ * ============================================================ */
+
+/** 本机设备覆盖层的 localStorage 键（按浏览器 profile 隔离 = 天然的「设备」边界） */
+export const TTS_DEVICE_KEY = "reader-tts-device-v1";
+
+/** 只属于「这台设备」的字段：换设备必然要重选，所以不进同步 */
+export type TtsDeviceOverride = Partial<
+  Pick<RewordTtsSettings, "engine" | "preferVoiceURIZh" | "preferVoiceURIEn" | "iflytekVoice">
+>;
+
+const TTS_DEVICE_FIELDS = ["engine", "preferVoiceURIZh", "preferVoiceURIEn", "iflytekVoice"] as const;
+
+function ttsDeviceStorage(): Storage | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    // Safari 隐私模式 / 沙箱 iframe 里访问 localStorage 会抛，按「无存储」处理
+    return null;
+  }
+}
+
+/** 读本机覆盖层；没有记录返回 null（= 跟随共享配置） */
+export function loadTtsDeviceOverride(): TtsDeviceOverride | null {
+  const st = ttsDeviceStorage();
+  if (!st) return null;
+  try {
+    const raw = st.getItem(TTS_DEVICE_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== "object") return null;
+    return obj as TtsDeviceOverride;
+  } catch {
+    return null;
+  }
+}
+
+/** 写本机覆盖层（整条覆盖，不合并） */
+export function saveTtsDeviceOverride(override: TtsDeviceOverride): void {
+  const st = ttsDeviceStorage();
+  if (!st) return;
+  try {
+    st.setItem(TTS_DEVICE_KEY, JSON.stringify(override || {}));
+  } catch {
+    /* 配额满/隐私模式，忽略：退化成「跟随共享」，不阻断朗读 */
+  }
+}
+
+/** 清除覆盖层 = 让这台设备重新跟随共享配置 */
+export function clearTtsDeviceOverride(): void {
+  const st = ttsDeviceStorage();
+  if (!st) return;
+  try {
+    st.removeItem(TTS_DEVICE_KEY);
+  } catch {
+    /* 忽略 */
+  }
+}
+
+/** 这台设备的嗓音/引擎是否已独立（面板分段控件的当前态） */
+export function isTtsDeviceScoped(): boolean {
+  return loadTtsDeviceOverride() !== null;
+}
+
+/** 从完整配置里抽出设备字段（用于写入本机） */
+export function pickTtsDeviceOverride(cfg: Partial<RewordTtsSettings> | null | undefined): TtsDeviceOverride {
+  const src = cfg || {};
+  const out: TtsDeviceOverride = {};
+  if (src.engine) out.engine = src.engine;
+  if (src.preferVoiceURIZh !== undefined) out.preferVoiceURIZh = src.preferVoiceURIZh;
+  if (src.preferVoiceURIEn !== undefined) out.preferVoiceURIEn = src.preferVoiceURIEn;
+  if (src.iflytekVoice !== undefined) out.iflytekVoice = src.iflytekVoice;
+  return out;
+}
+
+/**
+ * 把本机覆盖层叠到共享基线之上。
+ * ⚠️ 用 hasOwnProperty 而不是 `||`：用户显式选了「系统默认」（voiceURI = ""），
+ * 覆盖层里的空串是**有效值**（表示不指定嗓音），不能被共享值穿透。
+ * engine 例外：空串/空值无意义，忽略。
+ */
+export function applyTtsDeviceOverride(base: RewordTtsSettings): RewordTtsSettings {
+  const o = loadTtsDeviceOverride();
+  if (!o) return base;
+  const out: RewordTtsSettings = { ...base };
+  for (const k of TTS_DEVICE_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(o, k)) continue;
+    const v = (o as Record<string, unknown>)[k];
+    if (k === "engine") {
+      if (typeof v === "string" && v) out.engine = v as TtsEngineKind;
+      continue;
+    }
+    if (k === "iflytekVoice") {
+      if (typeof v === "string" && v) out.iflytekVoice = v;
+      continue;
+    }
+    // 发音人两键：空串 = 显式「系统默认」，照样写进去
+    (out as unknown as Record<string, unknown>)[k] = typeof v === "string" && v ? v : undefined;
+  }
+  return out;
+}
+
+/**
+ * 读设置：DEFAULT 兜底 → （可选）播种本机覆盖 → 叠覆盖层。
+ * seedDevice 只在移动端传 true：手机第一次进朗读面板时把共享里的嗓音复制成本机
+ * 覆盖，之后两端各改各的；桌面保持「跟随共享」，不无端多出一份重复配置。
+ */
+export function resolveTtsSettings(
+  shared: Partial<RewordTtsSettings> | null | undefined,
+  seedDevice = false,
+): RewordTtsSettings {
+  const base: RewordTtsSettings = { ...DEFAULT_REWORD_TTS, ...(shared || {}) };
+  if (seedDevice && !isTtsDeviceScoped()) {
+    saveTtsDeviceOverride(pickTtsDeviceOverride(base));
+  }
+  return applyTtsDeviceOverride(base);
+}
+
+/**
+ * 写设置时的另一半：把共享配置里原本的 4 个设备字段还回去。
+ * 否则「手机改了引擎」会顺着 saveTtsSettings 写进共享文件，把桌面的选择一起改掉。
+ */
+export function withSharedDeviceFields(
+  cfg: RewordTtsSettings,
+  shared: Partial<RewordTtsSettings> | null | undefined,
+): RewordTtsSettings {
+  const b = shared || {};
+  return {
+    ...cfg,
+    engine: (b.engine as TtsEngineKind) || DEFAULT_REWORD_TTS.engine,
+    preferVoiceURIZh: b.preferVoiceURIZh,
+    preferVoiceURIEn: b.preferVoiceURIEn,
+    iflytekVoice: b.iflytekVoice ?? DEFAULT_REWORD_TTS.iflytekVoice,
+  };
+}

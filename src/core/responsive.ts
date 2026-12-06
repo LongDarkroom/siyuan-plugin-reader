@@ -127,6 +127,9 @@ export function applyViewportTiers(w: number = layoutWidth()): void {
  * 「算作键盘弹起」的最小压缩量（px）。
  * 原值 150 是为了避开 iOS 地址栏收起（~60px）与横屏工具栏，但会漏掉
  * **浮动 / 半屏键盘**（压缩 100–140px）⇒ 2026-11-19 降到 120。
+ *
+ * 2026-12-06：**这个值不再用于最终判定**，只作为「无需焦点的强信号」分界
+ * （见 keyboardInset）。地址栏那种几十像素的抖动交给焦点判据去挡。
  */
 const KEYBOARD_MIN_SHRINK = 120;
 
@@ -159,13 +162,27 @@ function isEditableFocused(): boolean {
  *
  * 布局视口也一起缩的 WebView 里相减接近 0，此时返回 0 是**正确**的
  * （那些环境里 absolute 元素本来就跟着缩，无需再让）。
+ *
+ * 2026-12-06 两处修正（对齐 Readest）：
+ *  ① 布局视口取 **documentElement.clientHeight**，不再用 window.innerHeight。
+ *     iOS Safari 的 innerHeight 带着地址栏的口径，和 vv 相减会多算一段；
+ *     clientHeight 是真正的布局视口高，与 vv 同基准。
+ *  ② 阈值从「>120px 才算键盘」改成「>1px 且（焦点在可编辑元素 | 压缩 >120px）」。
+ *     原来那个 120 是为了挡地址栏抖动（~60px），代价是**半屏/浮动键盘**
+ *     （压缩 100–140px）在边界上时灵时不灵，贴底抽屉忽上忽下。
+ *     现在把「是不是键盘」交给最可靠的信号——焦点：只有真的在输入时，几十像素
+ *     的小压缩才算键盘；而没有焦点却压缩了一百多像素，那是键盘无疑（例如键盘还在
+ *     收起的动画里，焦点已先丢了）。
  */
 export function keyboardInset(): number {
   if (typeof window === "undefined") return 0;
   const vv = (window as any).visualViewport;
   if (!vv || typeof vv.height !== "number" || vv.height <= 0) return 0;
-  const shrunk = window.innerHeight - vv.height;
-  return shrunk > KEYBOARD_MIN_SHRINK ? Math.round(shrunk) : 0;
+  const layoutH = document.documentElement?.clientHeight || window.innerHeight;
+  const shrunk = layoutH - vv.height;
+  if (!(shrunk > 1)) return 0; // ≤1px 一律当没弹（也挡住负数：地址栏收起时 vv 会更高）
+  if (shrunk <= KEYBOARD_MIN_SHRINK && !isEditableFocused()) return 0;
+  return Math.round(shrunk);
 }
 
 /**

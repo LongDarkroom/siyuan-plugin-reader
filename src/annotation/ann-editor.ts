@@ -17,6 +17,7 @@ import { Protyle } from "siyuan";
 import { sanitizeHtml, stripIal, ensureBlockSeparators } from "./annotation-render.ts";
 import { configureKramdownLute, htmlToMd } from "./lute.ts";
 import { getLogger } from "../core/logger.ts";
+import { isTouchDevice } from "../core/env.ts";
 
 /**
  * 思源默认浮动工具栏项（与桌面端 Protyle 一致）。
@@ -380,6 +381,12 @@ export class AnnEditor {
                 const hasText = !!((first.textContent) || "").trim();
                 const hasRef = !!first.querySelector("[data-type='block-ref']");
                 if (hasText || hasRef) break;
+                // 2026-12-06：首块正持有焦点 / 选区时不删。
+                // 否则「Protyle 建块晚于两帧」的场景里，自动 focus 刚把光标放进首块、
+                // 这里又把首块删掉 ⇒ 焦点丢回 body ⇒ 移动端虚拟键盘当场回弹。
+                if (first.contains(document.activeElement)) break;
+                const sel = window.getSelection?.();
+                if (sel && sel.rangeCount > 0 && first.contains(sel.getRangeAt(0).startContainer)) break;
                 first.remove();
               }
             };
@@ -415,7 +422,13 @@ export class AnnEditor {
             this.emptyObserver = obs;
             this.inputHandler = refreshEmpty;
             refreshEmpty();
-            p.focus();
+            // 2026-12-06：触屏设备不做挂载后的自动聚焦。
+            // 此刻处于 rAF 异步栈：iOS 只认用户手势同步栈里的 focus（异步 focus 表现为
+            // 键盘闪现即收）；Android 上键盘弹出又会压小视口 → 触发阅读器重排回锚
+            // 抢焦点（ReaderView.scheduleReaderRelayout → foliate goTo 的 navigation
+            // 分支 node.focus()）→ 键盘回弹。
+            // 与微信读书 / Readest 一致：用户点输入区再弹键盘；桌面保持打开即输入。
+            if (!isTouchDevice()) p.focus();
 
             // ────────── 布局诊断（2026-11-12，默认关闭）──────────
             // 排查「批注框首行空白」时把 ANN_DEBUG_LAYOUT 置 true 即可全套启用。
@@ -554,7 +567,8 @@ export class AnnEditor {
       // 表格块前后需空行分隔，否则 Lute Md2BlockDOM 可能把表格与相邻文本合并解析
       md = ensureBlockSeparators(md || "");
       wysiwyg.innerHTML = lute.Md2BlockDOM(md);
-      if (!this.opts.readonly) this.focus();
+      // 同 mount：触屏不做程序自动聚焦（异步栈 focus 弹不出 / 保不住虚拟键盘）
+      if (!this.opts.readonly && !isTouchDevice()) this.focus();
     } catch (e) {
       getLogger().warn("[REword-Ann] 初始 note 写入失败", { error: e });
     }
@@ -577,7 +591,13 @@ export class AnnEditor {
 
   /** 聚焦编辑器（Protyle 或回退 contenteditable） */
   focus(): void {
-    try { this.protyle?.focus?.(); return; } catch (__swallowErr) { logSwallow(__swallowErr, "ann-editor.ts · focus", "debug"); }
+    // 2026-12-06 修复：原写法 `try { this.protyle?.focus?.(); return; }` 的 return
+    // 不区分 protyle 是否存在 —— 挂载尚未完成（rAF 重试窗口内）时 focus() 是空操作，
+    // 宿主点按处理又先 preventDefault 掉了默认聚焦 ⇒ 用户点输入区毫无反应。
+    // 现在只有 Protyle 真的存在才走它，否则落到宿主自身（contenteditable 回退模式可聚焦）。
+    if (this.protyle) {
+      try { this.protyle.focus?.(); return; } catch (__swallowErr) { logSwallow(__swallowErr, "ann-editor.ts · focus", "debug"); }
+    }
     try { this.el.focus(); } catch (__swallowErr) { logSwallow(__swallowErr, "ann-editor.ts · focus", "debug"); }
   }
 
@@ -675,7 +695,7 @@ export class AnnEditor {
     }
     // 回退兜底：contenteditable 无原生浮动栏 → 叠加轻量样式栏（选中即显示）
     this.setupFallbackToolbar();
-    this.focus();
+    if (!isTouchDevice()) this.focus(); // 触屏等用户点按聚焦（见 mount 注释）
   }
 
   private escapeHtml(s: string): string {

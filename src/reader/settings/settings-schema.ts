@@ -119,6 +119,19 @@ export interface RowDef {
    */
   readonly?: boolean;
   /**
+   * 手机端不渲染（2026-12-05）。
+   *
+   * 与 `hideInPdf` 同构，但按**端**而不是按书型。只给「在手机上拨了也白拨」的行用：
+   *   · 段内分栏 2/3 栏 —— 输出 `column-count: 3`，390px 上每栏约 118px，版式直接崩
+   *   · 最大栏数 / 每列宽度 / 排版模式（固定书页）—— 都是「按窗口算列宽」的桌面几何
+   *   · 左侧功能条 —— 执行层已用 `!isCompactToolbar` 强制关闭，开关是死的
+   *   · 滚轮翻页 —— 手机没有滚轮
+   *
+   * ⚠️ 隐藏 ≠ 不同步。这些字段的值仍然各自独立（见 `device-scope.ts` 的 DEVICE_FIELDS），
+   * 藏起来只是不让用户去拨一个没反应的开关。
+   */
+  hideInMobile?: boolean;
+  /**
    * 只读行的取值路径（2026-10-07，配合 readonly 用）。
    *
    * ## 为什么需要它
@@ -284,6 +297,18 @@ export interface TabDef {
 /* ============================================================
  * 二、路径读写工具
  * ============================================================ */
+
+/**
+ * 按端过滤行（2026-12-05）。
+ *
+ * 收在这里而不是写进 SettingsDialog，是为了让**渲染**与**搜索**用同一个口径：
+ * 搜索命中一条手机上看不到的行，点进去会跳到一个没有该项的 Tab（面板纹丝不动），
+ * 用户只会以为搜索坏了。
+ */
+export function filterRowsForDevice(rows: readonly RowDef[], mobile: boolean): RowDef[] {
+  if (!mobile) return rows as RowDef[];
+  return (rows as RowDef[]).filter((r) => !r.hideInMobile);
+}
 
 /** 按点号路径读取（支持 `layout.marginTopPx` 这类嵌套） */
 export function getByPath(obj: any, path: string): any {
@@ -667,6 +692,7 @@ export const TABS: TabDef[] = [
         rows: [
           {
             path: "layout.widthMode",
+            hideInMobile: true,
             label: t("排版模式"),
             ctrl: "segmented",
             options: [
@@ -690,6 +716,7 @@ export const TABS: TabDef[] = [
           // `ceil(书区宽 / 本值)` 自己算，我们不插手瓜分。
           {
             path: "layout.fixedWidthPx",
+            hideInMobile: true,
             label: t("每列宽度"),
             ctrl: "stepper",
             min: 480,
@@ -703,6 +730,7 @@ export const TABS: TabDef[] = [
           // `--_max-column-count: 2`，此前我们没覆盖 ⇒ 无论多窄都最多 2 栏。
           {
             path: "layout.maxColumnCount",
+            hideInMobile: true,
             label: t("最大栏数"),
             ctrl: "stepper",
             min: 1,
@@ -792,6 +820,7 @@ export const TABS: TabDef[] = [
           // 两个都叫「分栏数」会让用户以为是同一个东西。
           {
             path: "layout.columnCount",
+            hideInMobile: true,
             label: t("段内分栏"),
             ctrl: "segmented",
             options: [
@@ -803,6 +832,7 @@ export const TABS: TabDef[] = [
           },
           {
             path: "layout.columnGapPx",
+            hideInMobile: true,
             label: t("分栏间距"),
             ctrl: "slider",
             min: 0,
@@ -844,12 +874,14 @@ export const TABS: TabDef[] = [
         rows: [
           {
             path: "layout.railEnabled",
+            hideInMobile: true,
             label: t("左侧功能条"),
             ctrl: "switch",
             hint: t("竖条替代上下栏"),
           },
           {
             path: "layout.progressHairline",
+            hideInMobile: true,
             label: t("进度发丝线"),
             ctrl: "switch",
             hint: t("竖条外侧的进度细线"),
@@ -932,17 +964,17 @@ export const TABS: TabDef[] = [
         rows: [
           {
             path: "centerTapChrome",
-            label: t("点正文中间开合上下栏"),
+            label: t("桌面点正文中心开合上下栏"),
             ctrl: "switch",
-            hint: t("点正文中心开合；顶栏圆点仍可用"),
-            info: t("关闭时用顶栏收起后顶部中央的小圆点开合。开启后，桌面点正文中心、触屏点页面中心 1/3 也能开合；点其他位置仍会收起"),
+            hint: t("仅桌面；触屏点任意位置开合"),
+            info: t("仅影响桌面鼠标点击。关闭时用顶部中央的小圆点开合；开启后点正文中心也能开合。触屏不受此项影响——点正文任意位置都会开合"),
           },
           {
             path: "tapZoneTurn",
             label: t("点按左右两侧翻页"),
             ctrl: "switch",
-            hint: t("触屏左右 1/3 回退 / 前进"),
-            info: t("触屏上点左侧 1/3 回退、右侧 1/3 前进。关闭后左右点按不再翻页，只保留开合手势与圆点"),
+            hint: t("两侧翻页、中间开合"),
+            info: t("触屏上点左侧 1/3 回退、右侧 1/3 前进，中间 1/3 仍是开合上下栏。默认关闭——关闭后点正文任意位置都能开合上下栏、再点一次收起；翻页走左右横滑或底栏按钮"),
           },
         ],
       },
@@ -973,6 +1005,7 @@ export const TABS: TabDef[] = [
             // 判定写在 wheelPageTurn 消费侧（ReaderView.onReaderWheel）：
             // `settings.flow !== "paginated"` 直接放行不拦截。
             path: "wheelPageTurn",
+            hideInMobile: true,
             label: t("滚轮翻页"),
             ctrl: "switch",
             showIf: (s) => s.flow === "paginated",

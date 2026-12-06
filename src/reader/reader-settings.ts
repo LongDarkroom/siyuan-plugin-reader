@@ -24,6 +24,15 @@ export function getGlobalSettingsStore(): ReaderSettingsStore | null {
  */
 
 import { writable, type Writable } from "svelte/store";
+import {
+  pickDeviceFields,
+  applyDeviceFields,
+  restoreSharedFields,
+  seedDeviceOverride,
+  loadDeviceOverride,
+  clearDeviceOverride,
+  saveDeviceOverride,
+} from "./device-scope.ts";
 
 /**
  * 主题**配色**（2026-10-07 从 ReaderTheme 拆出）。
@@ -763,7 +772,10 @@ export const READER_DEFAULT_SETTINGS: ReaderSettings = {
   // 2026-10-24：滚轮翻页默认开（分页模式）。连续滚动模式自动不生效（原生滚动优先）。
   wheelPageTurn: true,
   // 2026-11-06：触屏左右点按翻页默认开（既有行为），关掉后只保留中心开合上下栏。
-  tapZoneTurn: true,
+  // 2026-12-06 改为**默认关**：触屏点按的默认语义改成「点正文即开合上下栏」，
+  // 用户明确要求「点屏幕出现、再点收起」（原来只能点顶栏小圆点，手机上很难找）。
+  // 开启本项才恢复左右 1/3 分区翻页；由 migrateTapZoneTurnDefault() 做一次性迁移。
+  tapZoneTurn: false,
   // 2026-11-06：中心点击是第二模式，默认关 —— 主入口是顶部中央的小圆点。
   centerTapChrome: false,
   selSearchEnabled: false,
@@ -1844,6 +1856,18 @@ export function detectLayoutPreset(input: {
   return "custom";
 }
 
+/**
+ * 设置深拷贝（2026-12-05）。
+ *
+ * 设置是纯 JSON 数据（字符串/数字/布尔/嵌套对象），`JSON.parse(JSON.stringify())`
+ * 足够且没有 structuredClone 的兼容顾虑（旧移动端 WebView 里它并不总是可用）。
+ * 必须深拷贝：`{...settings}` 只复制第一层，`layout` / `text` / `note` 仍是同一个
+ * 对象引用 —— 共享基线与运行时值会一起被改，「还原设备字段」就永远是空操作。
+ */
+function cloneSettings<T>(s: T): T {
+  return JSON.parse(JSON.stringify(s ?? {}));
+}
+
 export const FLOW_PRESETS: Record<ReaderFlow, { label: string }> = {
   paginated: { label: t("分页") },
   scrolled: { label: t("滚动") },
@@ -1878,6 +1902,18 @@ export class ReaderSettingsStore {
   private slices: Record<ReaderSettingsScope, ReaderSettings> = {
     book: { ...READER_DEFAULT_SETTINGS },
     pdf: { ...READER_DEFAULT_SETTINGS },
+  };
+  /**
+   * 共享基线快照（2026-12-05 设备覆盖层）。
+   *
+   * `slices` 是**本机运行时值**（共享 + 本机覆盖），`sharedSlices` 是**盘上原值**。
+   * 写盘一律用 sharedSlices —— 这样手机上改的字号、栏数永远不会顺着思源同步
+   * 跑到桌面去。两者只在 `DEVICE_FIELDS` 那几个路径上不同。
+   * 详见 `device-scope.ts` 文件头。
+   */
+  private sharedSlices: Record<ReaderSettingsScope, ReaderSettings> = {
+    book: cloneSettings(READER_DEFAULT_SETTINGS),
+    pdf: cloneSettings(READER_DEFAULT_SETTINGS),
   };
   /** 每个 scope 一个 Svelte store：订阅按 scope 隔离，跨 Tab 同步互不串扰 */
   private _stores: Record<ReaderSettingsScope, Writable<ReaderSettings>> = {
@@ -1939,10 +1975,35 @@ export class ReaderSettingsStore {
           });
         }
       }
+      // 2026-12-05：读到盘之后才接设备层。
+      // ⚠️ 放在 try 内是有意的 —— loadData 抛错（文件锁/权限）时 slices 还是
+      //    DEFAULT，这时若去「播种」，会把用户真正的本机设置整份覆盖成出厂值，
+      //    下次进阅读器观感突变且不可恢复。读失败就保持原样，等下次 load。
+      this._applyDeviceLayer();
     } catch (__swallowErr) { logSwallow(__swallowErr, "reader-settings.ts · load", "debug"); }
     this.loaded = true;
     // 加载完成后推送最新值 → 订阅者（含其它已开 Tab）立即生效
     this._push();
+  }
+
+  /**
+   * 接设备覆盖层（2026-12-05）。
+   *
+   * 三步，顺序不能换：
+   *   ① sharedSlices = 刚读完的共享值（含 `_mergeDefaults` 做的迁移结果，
+   *      所以迁移只会落在共享基线里，不会被本机覆盖层吞掉）
+   *   ② 播种：本机没记录时，用这份共享值克隆一套（老用户升级不丢设置）
+   *   ③ 叠覆盖层成运行时值
+   *
+   * 播种放在叠之前 —— 若先叠，`slices` 已经掺了上次的本机值，播种会把它当成
+   * 「共享值」再存一遍，等于把旧的本机设置固化成新的基线。
+   */
+  private _applyDeviceLayer(): void {
+    for (const s of ["book", "pdf"] as ReaderSettingsScope[]) {
+      this.sharedSlices[s] = cloneSettings(this.slices[s]);
+      seedDeviceOverride(s, this.slices[s]);
+      this.slices[s] = applyDeviceFields(this.slices[s], loadDeviceOverride(s));
+    }
   }
 
   /**
@@ -2042,6 +2103,27 @@ export class ReaderSettingsStore {
     if (!cjk) data.defaultCJKFont = movedCJK;
     if (serifIsOld) data.serifFont = NEW_SERIF_DEFAULT;
     if (sansIsOld) data.sansSerifFont = NEW_SANS_DEFAULT;
+  }
+
+  /**
+   * 一次性迁移（2026-12-06）：触屏点按的默认语义从「左右分区翻页」改为「开合上下栏」。
+   *
+   * ## 为什么要动存量值
+   * 旧默认 `tapZoneTurn: true` ⇒ 点正文只有左右两个 1/3 有反应，中间 1/3 需要另外
+   * 打开 `centerTapChrome`（默认关）才有反应。于是「点正文」在大多数位置**什么都不发生**，
+   * 唤出菜单只能点顶栏收起后的那个小圆点 —— 手机上很难命中；左手持机时拇指天然落在
+   * 左侧，想唤菜单反而会翻回上一页（2026-12-06 用户明确要求改掉）。
+   *
+   * ## 边界
+   * · 只把**仍等于旧默认 true** 的档改成 false；已经是 false 的不动。
+   * · 标记落盘后只跑一次 —— 用户之后在设置页手动打开「点按左右两侧翻页」不会被再次打回。
+   * · 全新档没有该键，走 READER_DEFAULT_SETTINGS 的 false，无需处理。
+   */
+  private _migrateTapZoneTurnDefault(data: any): void {
+    if (!data || typeof data !== "object") return;
+    if (data.__migratedTapZoneTurnDefault === true) return;
+    data.__migratedTapZoneTurnDefault = true;
+    if (data.tapZoneTurn === true) data.tapZoneTurn = false;
   }
 
   /**
@@ -2185,6 +2267,8 @@ export class ReaderSettingsStore {
     this._migrateWidthPct75(data);
     // 2026-12-01：把上一步刚压到 75 且一字未改的档归位到 80（标准档）
     this._migrateWidthPct80(data);
+    // 2026-12-06：触屏点按语义改为「点正文即开合上下栏」，旧默认 true 的档一次性归位
+    this._migrateTapZoneTurnDefault(data);
     this._migrateTextAlign(data);
     // 2026-11-04：字距/词距 px → em（依赖 fontSize，须在合并默认值前跑）。
     this._migrateSpacingEm(data);
@@ -2276,14 +2360,37 @@ export class ReaderSettingsStore {
   update(patch: Partial<ReaderSettings>, scope?: ReaderSettingsScope): ReaderSettings {
     const s = scope ?? "book";
     this.slices[s] = { ...this.slices[s], ...patch };
+
+    // 2026-12-05 设备覆盖层：patch 里出现的设备字段只写本机 localStorage。
+    // 注意 patch 有两种形状（`{fontSize}` 与 `{layout: 完整对象}`），
+    // pickDeviceFields 按路径取值，两种都能正确抽出。
+    saveDeviceOverride(s, pickDeviceFields(patch));
+    // 共享基线跟上：非设备字段用新值，设备字段还原成原值（下次写盘照它走）
+    this.sharedSlices[s] = restoreSharedFields(this.slices[s], this.sharedSlices[s]);
+
     this._stores[s].set({ ...this.slices[s] });
+    this._scheduleSave();
+    return this.get(s);
+  }
+
+  /**
+   * 防抖写盘（300ms）。
+   *
+   * ⚠️ 写的是 `sharedSlices` 而不是 `slices` —— 这是「本机改动不外流」的唯一保障。
+   * 误写成 slices 时症状是：手机上把字号调到 20，桌面同步后也变 20，
+   * 且用户改回去会把手机再带跑，两边互相拆台。
+   */
+  private _scheduleSave(): void {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => {
       this.plugin
-        .saveData(STORAGE_KEY, { version: 2, book: this.slices.book, pdf: this.slices.pdf })
+        .saveData(STORAGE_KEY, {
+          version: 2,
+          book: this.sharedSlices.book,
+          pdf: this.sharedSlices.pdf,
+        })
         .catch(() => {});
     }, 300);
-    return this.get(s);
   }
 
   /** 双分片作用域视图：duck-typed 与 ReaderSettingsStore 同签名（get/update/subscribe/load），
@@ -2302,9 +2409,21 @@ export class ReaderSettingsStore {
     };
   }
 
-  /** 数据面板「重置阅读设置」：两个分片一起恢复出厂 */
+  /**
+   * 数据面板「重置阅读设置」：两个分片一起恢复出厂。
+   *
+   * 2026-12-05：顺带清掉本机设备层。否则「恢复出厂」之后，字号/栏数会被
+   * localStorage 里那份旧覆盖层再盖回去，用户看到的是「点了重置没反应」。
+   * 这里不走 update()：update 会把 DEFAULT 的设备字段写回 localStorage（重建
+   * 覆盖层），而我们要的是**连覆盖层一起消失**。
+   */
   resetAll(): void {
-    this.update({ ...READER_DEFAULT_SETTINGS }, "book");
-    this.update({ ...READER_DEFAULT_SETTINGS }, "pdf");
+    for (const s of ["book", "pdf"] as ReaderSettingsScope[]) {
+      clearDeviceOverride(s);
+      this.slices[s] = cloneSettings(READER_DEFAULT_SETTINGS);
+      this.sharedSlices[s] = cloneSettings(READER_DEFAULT_SETTINGS);
+      this._stores[s].set({ ...this.slices[s] });
+    }
+    this._scheduleSave();
   }
 }

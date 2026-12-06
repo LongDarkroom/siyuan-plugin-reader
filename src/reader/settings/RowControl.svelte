@@ -8,6 +8,8 @@
   import { onMount, onDestroy, tick } from "svelte";
   import { get } from "svelte/store";
   import { t } from "../../i18n/index.ts";
+  // 2026-12-05：设备层标记（字号/版式这类值只存本机，不随思源同步）
+  import { isDeviceField } from "../device-scope.ts";
   import { getByPath, setByPath, type RowDef } from "./settings-schema.ts";
   import {
     showSettingsTip,
@@ -213,6 +215,94 @@
     onChange(row.path, v);
   }
 
+  /* ================= 滑块触屏适配（2026-12-06）=================
+   * 真机反馈「自定义字号的进度条，手指拖动特别不顺畅」，其余滑块（译文字号、
+   * 页面上下边距、语速 / 音高 / 音量）同理。
+   *
+   * 两个独立成因，这里解决第二个，CSS 解决第一个（4px 命中区，见
+   * settings-dialog.less 的 `body.re-w720` 段）：
+   *
+   * ## 为什么触屏拖动中不能每次 input 都提交
+   * `input` 事件在拖动时约 60 次/秒。每次 emit → 宿主 onSettingsDialogChange
+   * → `settingsStore.update()` → `applyStyles()` → 分页器 `forceRelayout()`
+   * **整本书重新分页**。手机上一次重排几十到几百毫秒，事件比渲染快得多，
+   * 主线程直接堵死：手指已经移开、滑块还停在旧位置，观感就是「拖不动」。
+   *
+   * 所以触摸手势改为**拖动期只更新本地显示、抬手才提交一次**：
+   *   · 本地显示（轨道填充 + 数值）即时跟手，零重排；
+   *   · 松手 commit 一次，整本书只重排一次。
+   * 鼠标保持原样（每次 input 实时生效）—— 桌面重排快，而且用户要边拖边看正文
+   * 预览；面板在手机上几乎盖满屏，实时预览本来也看不见。
+   *
+   * ⚠️ 不要用 `bind:value`：这里刻意保留单向 value，拖动期浏览器自己维护
+   *    input.value，Svelte 只在 store 真变化时写回，不会打断拖动。
+   * ============================================================ */
+  interface RangeTouchOpts {
+    /** 触屏拖动中：只更新本地显示值（更新轨道填充），不提交 */
+    local?: (v: number) => void;
+    /** 提交最终值（鼠标实时 / 触屏抬手 / 键盘方向键） */
+    commit: (v: number) => void;
+    /** 手势结束：清掉本地显示值，回到 store 真值 */
+    reset?: () => void;
+  }
+
+  function rangeTouch(node: HTMLInputElement, opts: RangeTouchOpts) {
+    /** 本次手势是否来自手指/笔 */
+    let touching = false;
+    /** 是否处于「只本地、不提交」的拖动中 */
+    let dragging = false;
+
+    const begin = (e: Event) => {
+      // 老 WebView 可能只发 touch 事件（无 pointerdown）⇒ 按触摸处理
+      const pt = (e as PointerEvent).pointerType;
+      touching = pt === "touch" || pt === "pen" || e.type === "touchstart";
+      if (!touching) return; // 鼠标：保持原有的实时提交
+      dragging = true;
+      opts.local?.(Number(node.value));
+    };
+
+    const onInput = () => {
+      const v = Number(node.value);
+      if (dragging) {
+        opts.local?.(v);
+        return;
+      }
+      opts.commit(v);
+    };
+
+    /** 手势收尾。change / pointerup / touchend 可能都到，用 dragging 保证只提交一次。 */
+    const end = () => {
+      if (dragging) {
+        dragging = false;
+        opts.commit(Number(node.value));
+        opts.reset?.();
+      }
+      touching = false;
+    };
+
+    node.addEventListener("pointerdown", begin);
+    node.addEventListener("touchstart", begin, { passive: true });
+    node.addEventListener("input", onInput);
+    node.addEventListener("change", end);
+    node.addEventListener("pointerup", end);
+    node.addEventListener("pointercancel", end);
+    node.addEventListener("touchend", end);
+    node.addEventListener("touchcancel", end);
+
+    return {
+      destroy() {
+        node.removeEventListener("pointerdown", begin);
+        node.removeEventListener("touchstart", begin);
+        node.removeEventListener("input", onInput);
+        node.removeEventListener("change", end);
+        node.removeEventListener("pointerup", end);
+        node.removeEventListener("pointercancel", end);
+        node.removeEventListener("touchend", end);
+        node.removeEventListener("touchcancel", end);
+      },
+    };
+  }
+
   /* ================= 数值双击输入（2026-11-30）=================
    * ± 按钮仍按 row.step 粗调（如页宽 5%），但用户想精调时双击中间的数值直接输入。
    * ⚠️ 手输值**不能**走 clampNum / snapToStep：那会把输入的 87% 吸附回 85%，
@@ -377,11 +467,30 @@
     emit(clampNum(base + delta * (row.step ?? 1)));
   }
 
-  /** 滑块百分比（用于 CSS 轨道填充） */
-  $: sliderBase = value ?? 0;
+  /**
+   * 触屏拖动中的本地值（2026-12-06，null = 没在拖）。
+   *
+   * 触摸拖动期先把值放这里，只驱动「轨道填充 + 数值」这两处显示，
+   * **绝不写 store** —— 写 store 就会整本书重排，手指立刻掉队。
+   * 抬手时 `rangeTouch` 的 `commit` 一次性提交，`reset` 再把它清回 null。
+   */
+  let dragVal: number | null = null;
+  /** marginPair 第二个滑块（下边距）的独立本地值，两个滑块各拖各的 */
+  let dragValSub: number | null = null;
+
+  /** 滑块百分比（用于 CSS 轨道填充）—— 拖动中跟着手指走，不等 store 回环 */
+  $: sliderBase = (dragVal ?? Number(displayValue)) || 0;
   $: sliderPct =
     row.min != null && row.max != null && row.max > row.min
       ? Math.max(0, Math.min(100, ((Number(sliderBase) - row.min) / (row.max - row.min)) * 100))
+      : 0;
+  /** 下边距滑块的填充百分比（2026-12-06：此前它没有 --rw-pct，轨道永远全灰） */
+  $: subSliderPct =
+    row.min != null && row.max != null && row.max > row.min
+      ? Math.max(
+          0,
+          Math.min(100, (((Number(dragValSub ?? marginBottom) || 0) - row.min) / (row.max - row.min)) * 100),
+        )
       : 0;
 
   /** marginPair 变换：上下边距合一行时，label 显示当前上边距值，作用于 top */
@@ -403,14 +512,21 @@
    * 边距是整数 px（step=4），这里主要是**防御性**：
    * 万一将来把 marginPair 复用到小数步长的字段上，不会又冒出长小数。
    */
+  /**
+   * marginPair 的下边距值（2026-10-08 加吸附）。
+   * 边距是整数 px（step=4），这里主要是**防御性**：
+   * 万一将来把 marginPair 复用到小数步长的字段上，不会又冒出长小数。
+   * 2026-12-06：拖动中取本地值（dragValSub），数值才跟手。
+   */
+  $: marginBottomBase = dragValSub ?? marginBottom;
   $: marginBottomShown =
-    typeof marginBottom === "number" && Number.isFinite(marginBottom) && row.step
-      ? snapToStep(marginBottom)
-      : marginBottom;
+    typeof marginBottomBase === "number" && Number.isFinite(marginBottomBase) && row.step
+      ? snapToStep(marginBottomBase)
+      : marginBottomBase;
 
-  /** 百分比显示（TTS 音量 0-1 → 0-100） */
+  /** 百分比显示（TTS 音量 0-1 → 0-100）；拖动中取本地值，数值才跟手 */
   $: shownValue =
-    row.path === "tts.volume" ? Math.round((Number(safeValue) || 0) * 100) : displayValue;
+    row.path === "tts.volume" ? Math.round((Number(sliderBase) || 0) * 100) : sliderBase;
 
   /**
    * 真正渲染到界面上的数值（2026-10-08）。
@@ -442,7 +558,11 @@
     on:click={onRowClick}
   >
     <div class="rw-label">
-      <span class="rw-label-text">{row.label}{#if row.info}<button
+      <span class="rw-label-text">{row.label}{#if isDeviceField(row.path)}<span
+          class="rw-device-chip"
+          data-txt={t("本机")}
+          title={t("只保存在这台设备，不参与同步")}
+          aria-label={t("本机")}></span>{/if}{#if row.info}<button
           type="button"
           class="rw-info"
           aria-label={t("说明")}
@@ -483,6 +603,12 @@
              用户分不清哪个管上、哪个管下（marginPair 的第一个滑块作用于 top）。 -->
         <div class="rw-slider-wrap" class:rw-slider-paired={isMarginPair}>
           {#if isMarginPair}<span class="rw-slider-tag">上</span>{/if}
+          <!-- ⚠️ 2026-12-06：这里的 value 必须是 displayValue，**不能**写 `dragVal ?? displayValue`。
+               Svelte 4 的 set_input_value 是无条件赋值，拖动中每次 input 都会把同一个值
+               再写回 input.value —— Chromium 会因此判定「外部改了值」并**中断正在进行的原生拖动**
+               （实测：从最左拖到最右，值反而停在 min）。
+               拖动中 displayValue 没变 ⇒ Svelte 不会碰 value，浏览器自己维护；
+               轨道填充与数值另走 --rw-pct / displaySafe，照样跟手。 -->
           <input
             type="range"
             min={row.min}
@@ -491,7 +617,15 @@
             value={displayValue}
             disabled={ro}
             style={`--rw-pct:${sliderPct}%`}
-            on:input={(e) => emit(clampNum(Number(e.currentTarget.value)))}
+            use:rangeTouch={{
+              local: (v) => {
+                dragVal = v;
+              },
+              commit: (v) => emit(clampNum(v)),
+              reset: () => {
+                dragVal = null;
+              },
+            }}
           />
           <!-- ⚠️ 2026-10-08：显示走 displaySafe（已按 step 吸附）。
                行间距/段间距这些 step<1 的行，存量脏数据会在这里暴露出长小数。 -->
@@ -531,13 +665,24 @@
           <!-- 上下边距合一行：第二个滑块紧跟其后，共用同一控制区 -->
           <div class="rw-slider-wrap rw-slider-sub">
             <span class="rw-slider-tag">下</span>
+            <!-- 同理：value 只用 store 值。拖动中回写 value 会中断 Chromium 原生拖动。 -->
             <input
               type="range"
               min={row.min}
               max={row.max}
               step={row.step ?? 1}
               value={marginBottom}
-              on:input={(e) => onChange("layout.marginBottomPx", clampNum(Number(e.currentTarget.value)))}
+              disabled={ro}
+              style={`--rw-pct:${subSliderPct}%`}
+              use:rangeTouch={{
+                local: (v) => {
+                  dragValSub = v;
+                },
+                commit: (v) => onChange("layout.marginBottomPx", clampNum(v)),
+                reset: () => {
+                  dragValSub = null;
+                },
+              }}
             />
             <span class="rw-value">{marginBottomShown}{row.unit ?? ""}</span>
           </div>

@@ -14,7 +14,17 @@
   import { createEventDispatcher, onMount, onDestroy } from "svelte";
   import { t } from "../../i18n/index.ts";
   import { getLogger } from "../../core/logger.ts";
-  import { TABS, type TabDef, getByPath, setByPath, searchSettings, type SearchHit } from "./settings-schema.ts";
+  import {
+    TABS,
+    type TabDef,
+    getByPath,
+    setByPath,
+    searchSettings,
+    filterRowsForDevice,
+    type SearchHit,
+  } from "./settings-schema.ts";
+  // 2026-12-05：端判定走统一入口（core/env.ts），供「手机隐藏无效行」使用
+  import { isMobile } from "../../core/env.ts";
   // 2026-11-06 与上下栏共用同一套线性图标（24 网格 / 1.75 描边 / 圆头）
   import { ICONS } from "../icons.ts";
   import RowControl from "./RowControl.svelte";
@@ -139,6 +149,13 @@
   let fontLoadingDoneHandler: (() => void) | null = null;
 
   /** PDF 下可见的 Tab */
+  /**
+   * 端判定（2026-12-05）。走 `core/env.ts` 的统一入口，不手写
+   * `getFrontend().endsWith(...)` —— 那是本项目早期散落判定的来源。
+   * 常量而非响应式：前端类型在一次会话内不会变。
+   */
+  const compactUI = isMobile();
+
   $: visibleTabs = TABS.filter((tab) => !(readerMode === "pdf" && tab.hideInPdf));
 
   /** 当前 Tab 定义 */
@@ -149,15 +166,23 @@
    * 提到派生变量是必要的：Svelte 4 的 `{#each}` 不支持 `??` 与可选链
    * （写 `{#each activeTab?.groups ?? []}` 会报 ParseError: Expected as）。
    */
-  $: groups = (activeTab && activeTab.groups ? activeTab.groups : []).filter((g: any) => {
-    if (!g.showIf) return true;
-    // 与 RowControl 同口径：条件函数抛错时按「不显示」处理，不带崩面板
-    try {
-      return !!g.showIf(settings ?? {}, extra ?? {});
-    } catch {
-      return false;
-    }
-  });
+  $: groups = (activeTab && activeTab.groups ? activeTab.groups : [])
+    .filter((g: any) => {
+      if (!g.showIf) return true;
+      // 与 RowControl 同口径：条件函数抛错时按「不显示」处理，不带崩面板
+      try {
+        return !!g.showIf(settings ?? {}, extra ?? {});
+      } catch {
+        return false;
+      }
+    })
+    // 2026-12-05：手机端剔除「拨了也白拨」的行（分栏 / 固定书页 / 左侧竖条 / 滚轮）。
+    // 整组被剔空时连标题一起收掉 —— 留一个空标题加「无」比不显示更费解。
+    .map((g: any) => ({
+      ...g,
+      rows: filterRowsForDevice(g.rows ?? [], compactUI),
+    }))
+    .filter((g: any) => g.rows.length > 0);
 
   /**
    * 搜索结果（2026-10-07）。
@@ -169,7 +194,9 @@
    *   用户以为搜索坏了）。搜不到比跳到空处友好。
    */
   $: hits = query.trim()
-    ? searchSettings(query, settings, visibleTabs.map((x) => x.key))
+    ? searchSettings(query, settings, visibleTabs.map((x) => x.key)).filter(
+        (h) => !compactUI || !h.row.hideInMobile,
+      )
     : [];
   $: searching = query.trim().length > 0;
 
