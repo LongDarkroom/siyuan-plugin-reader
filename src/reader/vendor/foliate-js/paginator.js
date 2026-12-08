@@ -365,6 +365,13 @@ const injectViewTransitionStyles = () => {
 
 const lerp = (min, max, x) => x * (max - min) + min
 const easeOutQuad = x => 1 - (1 - x) * (1 - x)
+// [REword patch 2026-12-07] 翻页动画时长的默认值与合法区间。
+// 宿主可以在滚轮手势里把 `turn-duration` 属性改成"跟手时长"（见 ReaderView
+// 的 wheelTurnDuration）—— 平滑滚动软件（Mos / Mac Mouse Fix 等）把一格滚轮
+// 放大成 600ms+ 的事件流，若动画仍固定 300ms，滑完就有 300ms 画面完全静止，
+// 观感就是"顿"。让动画覆盖相邻两页的间隔，视觉上才连续。
+const DEFAULT_TURN_DURATION = 300
+const clampTurnDuration = v => Math.max(120, Math.min(900, v))
 // rAF animation of a scalar (used for the native scroll offset). Unlike the
 // CSS-transform animate, this never composites the whole section as a
 // single layer, so it doesn't block when the section exceeds the GPU texture
@@ -2180,6 +2187,11 @@ export class Paginator extends HTMLElement {
     get noContinuousScroll() {
         return this.scrolled && this.hasAttribute('no-continuous-scroll')
     }
+    /** 翻页动画时长（ms）。属性 `turn-duration` 由宿主按滚轮手势节奏设置。 */
+    get #turnDuration() {
+        const v = parseInt(this.getAttribute('turn-duration') || '', 10)
+        return Number.isFinite(v) ? clampTurnDuration(v) : DEFAULT_TURN_DURATION
+    }
     // The layered turn styles (slide/curl, readest#555) rasterize the outgoing
     // page with the View Transitions API; when the engine lacks it the caller
     // falls through to the push/two-phase animations, so old WebViews keep
@@ -3143,7 +3155,7 @@ export class Paginator extends HTMLElement {
                 const dragStartX = this.#dragTranslateX
                 this.#dragTranslateX = 0
                 return slideTurnAnimation(
-                    this.#container, this.scrollProp, offset, exitSign, width, 300,
+                    this.#container, this.scrollProp, offset, exitSign, width, this.#turnDuration,
                     () => id !== this.#slideTurnId,
                     // Reposition the background segments for the new scroll
                     // offset while both pages are off-screen.
@@ -3169,7 +3181,7 @@ export class Paginator extends HTMLElement {
             // cssAnimateScroll path even for large sections (readest#4768).
             if (!this.hasAttribute('gpu-composite')
                 && this.#renderedViewSize > RAF_ANIMATE_SCROLL_THRESHOLD) {
-                return rafAnimateScroll(startPosition, offset, 300, easeOutQuad, x => {
+                return rafAnimateScroll(startPosition, offset, this.#turnDuration, easeOutQuad, x => {
                     this.#container[this.scrollProp] = x
                     if (!this.scrolled) this.#replaceBackground()
                 }).then(() => {
@@ -3205,7 +3217,7 @@ export class Paginator extends HTMLElement {
                 this.scrollProp,
                 startPosition,
                 offset,
-                300,
+                this.#turnDuration,
             ).then(() => {
                 this.#isAnimating = false
                 this.#bgAnimContext = null

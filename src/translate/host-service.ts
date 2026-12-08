@@ -215,6 +215,7 @@ export class AiTranslateService {
       enabled: s.enabled !== false,
       baseUrl: s.baseUrl || "",
       apiKey: s.apiKey || "",
+      headers: s.headers || {},
       model,
       temperature: 0.2,
       maxTokens: s.maxTokens || 4096,

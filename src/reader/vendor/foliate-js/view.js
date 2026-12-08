@@ -1,3 +1,7 @@
+// ⚠️ 本文件【未被引用】，是上游 foliate 的原始副本，仅供参考对照。
+// ReaderView 实际 import 的是同目录的 **view-light.js**（见 ReaderView.svelte 顶部）。
+// 2026-12-08 踩过坑：悬浮预览的事件派发改在这里，构建后完全无效。
+// 改 foliate 行为请改 view-light.js。
 import * as CFI from './epubcfi.js'
 import { TOCProgress, SectionProgress, PageProgress } from './progress.js'
 import { Overlayer } from './overlayer.js'

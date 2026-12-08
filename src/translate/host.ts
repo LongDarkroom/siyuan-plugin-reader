@@ -444,7 +444,7 @@ export class TranslateHost {
     const url = (baseUrl ?? this.settings.baseUrl ?? "").trim();
     const key = apiKey ?? this.settings.apiKey ?? this.settings.aiApiKey ?? "";
     try {
-      const models = await fetchModelList(url, key);
+      const models = await fetchModelList(url, key, undefined, undefined, (this.settings as any).headers);
       return { ok: true, models };
     } catch (e: any) {
       return { ok: false, models: [], error: String(e?.message ?? e) };
@@ -634,6 +634,7 @@ export class TranslateHost {
         enabled: true,
         baseUrl,
         apiKey,
+        headers: (s as any).headers || {},
         model,
         temperature: 0.2,
         maxTokens: 2048,

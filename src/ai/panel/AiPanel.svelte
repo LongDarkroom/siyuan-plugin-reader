@@ -486,6 +486,7 @@
       ...base,
       baseUrl: cred.baseUrl,
       apiKey: cred.apiKey,
+      headers: cred.headers || {},
       model: cred.model,
       temperature: cred.temperature,
       maxTokens: cred.maxTokens,
@@ -944,6 +945,7 @@
     const target = resolveAutoRenameTarget(settings, {
       baseUrl: cred.baseUrl,
       apiKey: cred.apiKey,
+      headers: cred.headers,
       model: cred.model,
     });
     if (!target) return;
@@ -954,6 +956,7 @@
           ...engineSettings(),
           baseUrl: target.baseUrl,
           apiKey: target.apiKey,
+          headers: target.headers || {},
           model: target.model,
           temperature: 0.2,
           maxTokens: 256,
@@ -1130,7 +1133,7 @@
 
   function maskedError(m: AiChatMessage): string {
     const raw = String(m.errorText || (m.error ? m.content : "") || "");
-    return maskApiKeyInText(raw, cred.apiKey).trim() || t("无错误详情");
+    return maskApiKeyInText(raw, cred.apiKey, cred.headers).trim() || t("无错误详情");
   }
 
   async function copyError(m: AiChatMessage): Promise<void> {
@@ -1610,7 +1613,7 @@
     if (!res?.ok) {
       done.error = true;
       // 已生成的部分保留在气泡里；错误原文先脱敏再落盘，避免凭据随导出/存储外泄
-      done.errorText = maskApiKeyInText(String(res?.error || ""), cred.apiKey).trim()
+      done.errorText = maskApiKeyInText(String(res?.error || ""), cred.apiKey, cred.headers).trim()
         || t("请求失败，请稍后重试");
     }
     if (toolNotice) notice = notice ? `${notice}；${toolNotice}` : toolNotice;

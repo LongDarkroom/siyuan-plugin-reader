@@ -38,6 +38,7 @@
     AUTO_RENAME_PROMPT_MAX,
     DEFAULT_AUTO_RENAME_PROMPT,
   } from "../auto-title.ts";
+  import { parseHeaderLines, serializeHeaders, isBrowserForbiddenHeader } from "../ai-settings.ts";
 
   /** 取当前插件设置（保存后重读，避免窗口内出现旧值） */
   export let getSettings: (() => any) | undefined = undefined;
@@ -106,6 +107,14 @@
   let saveError = "";
   let confirmDiscard = false;
   let showKey = false;
+  /**
+   * 自定义请求头文本框是本地态：解析结果写进 draft.headers，但文本本身不回写，
+   * 否则半行（`x-opencode-`）会被解析丢掉、打字被吞。
+   */
+  let headerText = "";
+  let headerBad: string[] = [];
+  $: headerCount = Object.keys(draft?.settings?.headers || {}).length;
+  $: headerForbidden = Object.keys(draft?.settings?.headers || {}).filter(isBrowserForbiddenHeader);
   /** 模型区：列表常驻、点行即切换；手动添加收进二级输入 */
   let modelQuery = "";
   let manualOpen = false;
@@ -157,6 +166,7 @@
     const initial = createDraft(getSettings?.() ?? null, prefs);
     draft = initialDraft(initial.settings, initial.prefs);
     baseline = initialDraft(initial.settings, initial.prefs);
+    syncHeaderText();
     previousFocus = document.activeElement;
     tick().then(() => {
       dialogEl?.querySelector<HTMLElement>("[data-autofocus]")?.focus();
@@ -190,6 +200,18 @@
     draft = { ...draft, prefs: { ...draft.prefs, ...patch } };
     saved = false;
     if (errors.length) errors = [];
+  }
+
+  /** 文本框跟随 draft.headers 重建：只在草稿被整体替换（打开/切平台/保存后）时调用 */
+  function syncHeaderText(): void {
+    headerText = serializeHeaders(draft?.settings?.headers);
+    headerBad = [];
+  }
+
+  function onHeaderText(e: Event): void {
+    const parsed = parseHeaderLines(textFrom(e));
+    headerBad = parsed.bad;
+    setS({ headers: parsed.headers });
   }
 
   function numFrom(e: Event): number {
@@ -359,15 +381,24 @@
   function pickPlatform(id: string): void {
     if (!draft || id === draft.settings.activePlatformId) return;
     draft = switchPlatform(draft, id);
+    syncHeaderText();
     saved = false;
     if (errors.length) errors = [];
     conn = { state: "idle", text: "" };
   }
 
+  /** 报错文本里的凭据脱敏：API Key 之外，自定义请求头的值同样可能是 token */
   function mask(text: string): string {
     const key = String(draft?.settings.apiKey || "");
-    if (key.length < 8 || !text.includes(key)) return text;
-    return text.split(key).join(`${key.slice(0, 4)}****${key.slice(-4)}`);
+    let out = key.length >= 8 && text.includes(key)
+      ? text.split(key).join(`${key.slice(0, 4)}****${key.slice(-4)}`)
+      : text;
+    for (const value of Object.values(draft?.settings.headers || {})) {
+      const secret = String(value || "");
+      if (secret.length < 6 || !out.includes(secret)) continue;
+      out = out.split(secret).join(`${secret.slice(0, 3)}****${secret.slice(-3)}`);
+    }
+    return out;
   }
 
   async function runFetch(merge: boolean): Promise<void> {
@@ -380,7 +411,13 @@
     conn = { state: "loading", text: t("正在连接…") };
     const started = Date.now();
     try {
-      const list = await fetchModelList(baseUrl, String(draft.settings.apiKey || ""));
+      const list = await fetchModelList(
+        baseUrl,
+        String(draft.settings.apiKey || ""),
+        undefined,
+        undefined,
+        draft.settings.headers,
+      );
       const spent = Math.max(1, Date.now() - started);
       if (merge) {
         // 目录与启用的分层：/v1/models 全量进目录，加入仍靠用户逐个勾选
@@ -429,6 +466,7 @@
       // 回读插件设置：补丁不含翻译等外部字段，不能拿它当新的基线
       const normalized = createDraft(getSettings?.() ?? patch, nextPrefs);
       draft = createDraft(normalized.settings, normalized.prefs);
+      syncHeaderText();
       baseline = createDraft(normalized.settings, normalized.prefs);
       confirmDiscard = false;
       saved = true;
@@ -643,6 +681,29 @@
               </div>
               <span class="ai-set-help">{t("密钥只写入本机设置，不会出现在日志或导出的会话里。")}</span>
             </div>
+
+            <details class="ai-set-adv">
+              <summary>{t("自定义请求头")}{#if headerCount} · {t("{n} 条", { n: headerCount })}{/if}</summary>
+              <div class="ai-set-field">
+                <textarea
+                  class="ai-set-textarea"
+                  rows="4"
+                  spellcheck="false"
+                  placeholder="x-opencode-session: ses1f4a2b…"
+                  value={headerText}
+                  on:input={onHeaderText}
+                ></textarea>
+                <span class="ai-set-help">
+                  {t("每行一条「名称: 值」，# 开头是注释。部分网关或订阅必须带指定请求头才放行（如 OpenCode Go 的 x-opencode-session）。")}
+                </span>
+                {#if headerBad.length}
+                  <span class="ai-set-help err">{t("这些行没认出来：{lines}", { lines: headerBad.join(" / ") })}</span>
+                {/if}
+                {#if headerForbidden.length}
+                  <span class="ai-set-help err">{t("{names} 由浏览器接管，直连模式不会生效；走内核代理时才会带上。", { names: headerForbidden.join(", ") })}</span>
+                {/if}
+              </div>
+            </details>
 
             <div class="ai-set-field" class:err={!!errorFor("model")}>
               <div class="ai-set-labelrow">

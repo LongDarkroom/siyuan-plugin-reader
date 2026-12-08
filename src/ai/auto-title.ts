@@ -79,6 +79,8 @@ export function cleanAutoTitle(raw: unknown): string {
 export interface AutoRenameTarget {
   baseUrl: string;
   apiKey: string;
+  /** 该平台的自定义请求头（命名请求换平台时也必须跟着换，否则缺头的平台直接 4xx） */
+  headers?: Record<string, string>;
   model: string;
   /** 实际使用的平台 id；空串表示跟随当前对话 */
   platformId: string;
@@ -94,7 +96,7 @@ export interface AutoRenameTarget {
  */
 export function resolveAutoRenameTarget(
   settings: any,
-  fallback?: { baseUrl?: string; apiKey?: string; model?: string },
+  fallback?: { baseUrl?: string; apiKey?: string; headers?: Record<string, string>; model?: string },
 ): AutoRenameTarget | null {
   const list: any[] = Array.isArray(settings?.platforms) ? settings.platforms : [];
   const currentId = String(settings?.activePlatformId || "");
@@ -107,7 +109,7 @@ export function resolveAutoRenameTarget(
     const apiKey = String(fallback?.apiKey ?? settings?.apiKey ?? current?.apiKey ?? "");
     const model = String(fallback?.model ?? settings?.model ?? current?.models?.[0] ?? "").trim();
     if (!baseUrl || !model) return null;
-    return { baseUrl, apiKey, model, platformId: "" };
+    return { baseUrl, apiKey, headers: fallback?.headers ?? current?.headers ?? settings?.headers ?? {}, model, platformId: "" };
   }
 
   const models: string[] = Array.isArray(explicit.models)
@@ -117,7 +119,7 @@ export function resolveAutoRenameTarget(
   const model = models.includes(wantedModel) ? wantedModel : (models[0] || "");
   const baseUrl = String(explicit.baseUrl || "").trim();
   if (!baseUrl || !model) return null;
-  return { baseUrl, apiKey: String(explicit.apiKey || ""), model, platformId: explicit.id };
+  return { baseUrl, apiKey: String(explicit.apiKey || ""), headers: explicit.headers || {}, model, platformId: explicit.id };
 }
 
 /**

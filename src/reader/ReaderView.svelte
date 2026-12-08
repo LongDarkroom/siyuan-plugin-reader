@@ -7379,7 +7379,14 @@ import { getLogger } from "../core/logger.ts";
    * 口径（对齐微信读书 / Readest）：
    *  - 只在**分页模式**生效；连续滚动模式正文本来就能滚，滚轮归原生滚动管。
    *  - 方向用**逻辑方向**（下一段），与书写方向无关 —— RTL 书里滚轮向下仍是"下一页"。
-   *  - 阈值 30px + 200ms 空闲重置：一次滑动只翻一页，惯性尾巴不连翻。
+   *  - 2026-12-07 起判定改成"手势配额"（详见 wheel-gesture.ts 头注释）：
+   *    平滑滚动软件把一格重采样成一长串 16ms 事件，旧的"翻页后固定 180ms 抑制"
+   *    每 180ms 就会重新攒够一页 ⇒ 稍微滚一下就翻 4~5 页。
+   *    现在一次手势里第 1 页 30px，之后每页恒定 330px（≈ 软件放大后"一格"的行程）；
+   *    物理滚轮"一格"（位移 ≥40px 且间隔 ≥60ms）仍是一格一页，连滚跟手；反向一碰就回。
+   *  2026-12-07 二次修正：节流取"动画时长 + 110ms"。固定 300ms 动画配 250ms 节流时，
+   *    下一页会在 foliate 还锁着的时候到达并被静默吞掉（"滚了没反应"）。
+   *    ⚠️ 不要试图靠"拉长动画"消除静止期 —— 大位移 + 长时间会直接让人晕，已实测否决。
    *
    * 为什么要单独一套挂载逻辑（而不是直接在 onStageWheel 里判）：
    *  ① passive:false 的 wheel 监听会让浏览器放弃滚轮滚动的合成器优化
@@ -7398,6 +7405,30 @@ import { getLogger } from "../core/logger.ts";
     return wheelDetector;
   }
 
+  /**
+   * 滚轮翻页的节流窗口（2026-12-07，**固定值**）。
+   *
+   * ## 只用固定值，不做"跟手时长"
+   *
+   * 曾试过让动画时长跟着手势节奏自适应（140~560ms），想让画面一直滑、没有
+   * 静止期。实测被否：整页横移持续半秒多，而平滑滚动软件还在持续推事件，
+   * 画面长时间大幅摇晃 —— 用户反馈"非常晕、想吐"。**大位移 + 长时间 = 晕**，
+   * 这不是参数口味问题，是这个方向本身错。
+   *
+   * 所以动画回到 foliate 默认的 300ms（`turn-duration` 不设 = 300），
+   * 这里只留一个必须遵守的不等式：
+   *
+   *   `suppressMs ≥ 动画时长`
+   *
+   * 因为 foliate 的 `#turnPage` 在动画期间 `#locked = true`（同节 = 动画时长；
+   * 跨节再加 `wait(100)`），此时到达的 `next()` 会被**静默 return**，而滚轮
+   * 判定器已经把那一页的位移扣掉了 ⇒ 用户看到的是"滚了没反应"。旧值 250ms
+   * 短于 300ms 的动画，正好落在这个坑里。
+   */
+  const WHEEL_TURN_DURATION_MS = 300;
+  /** 跨节翻页还要等 `wait(100)`，所以余量取 110 */
+  const WHEEL_TURN_SUPPRESS_MS = WHEEL_TURN_DURATION_MS + 110;
+
   /** 滚轮翻页当前是否可用 */
   function wheelTurnEnabled(): boolean {
     if (!view) return false;
@@ -7413,6 +7444,7 @@ import { getLogger } from "../core/logger.ts";
     // 2026-10-25：浮层（设置弹窗/词典/脚注/hint/停靠侧栏面板等）内的滚轮
     // 不属于正文翻页意图，直接放行给浮层自己滚动（详见 isWheelOverOverlay 注释）
     if (isWheelOverOverlay(e)) return;
+    const now = Date.now();
     const dir = getWheelDetector().feed({
       deltaX: e.deltaX,
       deltaY: e.deltaY,
@@ -7421,9 +7453,9 @@ import { getLogger } from "../core/logger.ts";
       // 的相对值 —— iframe 里的 100 和父文档里的 5000 不可比。混着喂时，父文档事件翻页后
       // 把 firedAt 记成大数，随后 iframe 事件（时钟更小）算出的 now - firedAt 为负，
       // 永远落在 180ms 抑制窗口内 ⇒ 滚轮彻底失灵（且因提前 return，空闲复位也救不回来）。
-      timeStamp: Date.now(),
+      timeStamp: now,
       deltaMode: e.deltaMode,
-    });
+    }, { suppressMs: WHEEL_TURN_SUPPRESS_MS });
     if (!dir) return;
     // 自己接管 ⇒ 阻止原生滚动/缩放，并止住冒泡（冒到思源宿主会被宿主的滚轮逻辑二次响应）。
     e.preventDefault();
@@ -8738,6 +8770,8 @@ import { getLogger } from "../core/logger.ts";
     // ⚠️ 必须挂在这里而不是另起 Esc 监听 —— 全局 `:3191` 的 Escape 已经走 closeAllPopovers，
     //   挂进去才能保证「Esc / 点空白 / 打开其它浮层」三条路径都会收起它。
     closeNoteFolds();
+    // 2026-12-08：气泡形态的 ⋯ 菜单（复制/导出/删除）同样走统一收起链路
+    closeNoteMenu();
   }
 
   function onContainerMouseDown(_e: MouseEvent) {
@@ -9162,17 +9196,23 @@ import { getLogger } from "../core/logger.ts";
     labels: { id: string; name: string; color: string }[];
     styleLabel: string; // 样式中文名（如「直线」）—— 折叠触发器上显示
     place: ToolbarPlace; // 2026-08-29 四向避让（above|below|left|right），绝不压住选中文本
+    /** 2026-12-08 Shift 悬浮预览态：隐藏整行操作图标，移开即收起 */
+    peek?: boolean;
   } = {
     visible: false, x: 0, y: 0, mode: "create",
     id: null, cfi: "", text: "",
     style: getDefaultAnnotationStyle(), color: getDefaultAnnotationColor(), note: "", group: "未分组",
     time: "", labels: [], styleLabel: t("直线"),
-    place: "below",
+    place: "below", peek: false,
   };
   let noteEditorEl: HTMLElement | null = null;
   /** 卡片左上角（容器坐标）。2026-11-06 起由 JS 按实测尺寸算，
    *  CSS 不再用 transform 定位（见 layoutNoteCard 的根因说明）。 */
   let noteCardBox = { left: 0, top: 0, ready: false };
+  /** 小啾啾的横向落点（px，相对卡片左缘）。卡片会被夹进内容区 ⇒ 卡心不一定还对着
+   *  选区中心，尖片若死守 50% 就会指着一片空白（划词工具栏踩过同一个坑，见 --sel-tail-x）。
+   *  由 layoutNoteCard 每次重锚时写入，CSS 侧 `left: var(--note-tail-x, 50%)`。 */
+  let noteTailX = 0;
   let noteCardRO: ResizeObserver | null = null;
   let noteLayoutSeq = 0;
   /* ============================================================
@@ -9359,14 +9399,19 @@ import { getLogger } from "../core/logger.ts";
 
 
   /**
-   * 批注卡片宽度（2026-10-08 改版：268 → 400，横向长方形）。
+   * 批注卡片宽度（2026-10-08：268 → 400；2026-12-08：400 → 460 → 430）。
+   *
+   * 430 的来历：卡片主体是「引用一行 + 正文 + 操作行」，
+   * 400 时引用一行读不完、整体像竖长条；460 又偏横（用户第二次反馈「x 轴太长」）。
+   * 430 是这两轮之间的落点 —— 引用能一行读完，卡片比例仍在 4:1 左右。
+   * 再宽在带侧栏的 13 寸屏上会被 max-width 收窄，反而两侧留白不均。
    *
    *🔴 **CSS 与 JS 必须共用这一个值**
    * `positionPopupNear(rect, popupW, popupH)` 用它算四向避让与水平夹紧；
    * 若 CSS 改了而 JS 没改（或反过来），弹窗会按旧宽度算夹紧范围 ⇒ 卡片右边被裁 / 溢出。
    * 改动时务必两边一起动（测试 `smoke-note-card.test.mjs` 有断言守这条）。
    */
-  const NOTE_CARD_W = 400;
+  const NOTE_CARD_W = 380;
 
   /** 折叠气泡的展开状态：2026-10-08 起样式条/ 色板收成单个触发器，点击才展开。
    *  同时只允许一个展开（点另一个会收起前一个）。 */
@@ -9378,6 +9423,25 @@ import { getLogger } from "../core/logger.ts";
   }
   function closeNoteFolds() {
     if (noteFold.style || noteFold.color) noteFold = { style: false, color: false };
+  }
+
+  /**
+   * 气泡形态的 ⋯ 菜单（2026-12-08 改版）。
+   *
+   * 改版前气泡里挤着「2 折叠触发器 + 复制/导出/删除/取消/保存」共 7 个按钮，
+   * 速览态还要多一个编辑入口 —— 一行塞不下，缩到 14px 图标仍然吵。
+   * 现在：速览态只留「⋯ + 编辑」，编辑态留「5 色点 │ 3 样式 │ ⋯ │ ✕ ✓」，
+   * 复制/导出/删除统一收进菜单；删除在菜单内做二次确认（不弹系统确认框）。
+   */
+  let noteMenuOpen = false;
+
+  function toggleNoteMenu(e?: MouseEvent) {
+    e?.stopPropagation();
+    noteMenuOpen = !noteMenuOpen;
+  }
+  function closeNoteMenu() {
+    if (!noteMenuOpen) return;
+    noteMenuOpen = false;
   }
 
   /**
@@ -9396,8 +9460,10 @@ import { getLogger } from "../core/logger.ts";
   function onNoteCardClick(e: MouseEvent) {
     const t = e.target as Element | null;
     if (!t) return;
-    if (t.closest?.(".reader-note-pop") || t.closest?.(".reader-note-fold")) return;
+    // 2026-12-08：⋯ 菜单也进白名单 —— 在菜单里点一项不应先把菜单收起（确认视图会被它吃掉）
+    if (t.closest?.(".reader-note-pop") || t.closest?.(".reader-note-fold") || t.closest?.(".reader-note-menu")) return;
     closeNoteFolds();
+    closeNoteMenu();
   }
 
   /**
@@ -9497,6 +9563,9 @@ import { getLogger } from "../core/logger.ts";
       return;
     }
     if (e.key === "Escape") {
+      // 2026-12-08：Esc 的优先级 —— 先收 ⋯ 菜单（菜单开着时 Esc 只关菜单），
+      // 再收折叠气泡，最后才是「落库 + 关卡片」。
+      if (noteMenuOpen) { e.preventDefault(); e.stopPropagation(); closeNoteMenu(); return; }
       // 全局 `:3191` 的 Escape → closeAllPopovers() 已会关卡片；
       // 这里只需把折叠气泡也收掉，并把事件**冒泡上去**（不要拦）。
       closeNoteFolds();
@@ -10860,10 +10929,10 @@ import { getLogger } from "../core/logger.ts";
   /**
    * 2026-11-19 P1-5：弹窗在**当前可用宽度**下的真实宽度。
    *
-   * CSS 侧是 `width: 400px; max-width: calc(100% - 16px)`（100% = `.reader-view`），
-   * 所以手机上真实渲染是 `min(400, 容器宽 - 16)`；而定位算法（positionPopupNear /
-   * 首帧预估）过去一直按设计值 400 算夹紧范围 ⇒ 卡片被多推
-   * `(400 - 实际)/2` 贴到右缘（360px 屏上是 28px），要等下一帧实测才纠正。
+   * CSS 侧是 `width: 430px; max-width: calc(100% - 16px)`（100% = `.reader-view`），
+   * 所以手机上真实渲染是 `min(430, 容器宽 - 16)`；而定位算法（positionPopupNear /
+   * 首帧预估）过去一直按设计值算夹紧范围 ⇒ 卡片被多推
+   * `(设计宽 - 实际)/2` 贴到右缘（360px 屏上是 54px），要等下一帧实测才纠正。
    *
    * 这里把「设计宽度」收敛成「实际可用宽度」，**不改 NOTE_CARD_W 常量本身** ——
    * 它仍是设计宽度、也是与 CSS `--note-card-w` 的对照值
@@ -10916,7 +10985,7 @@ import { getLogger } from "../core/logger.ts";
   /** 根据标注记录填充并弹「简易预览卡」（preview 态）。
    *  2026-08-26 用户设计：有笔记批注 → 先弹只读预览（时间+笔记+标签+复制/编辑/删除图标），
    *  点「✏️ 笔记」才展开完整编辑器 (mode="edit")。 */
-  function showPreviewViewer(rec: { id: string; cfi: string; color: string }, rect?: SelRect | null) {
+  function showPreviewViewer(rec: { id: string; cfi: string; color: string }, rect?: SelRect | null, opts?: { peek?: boolean }) {
     if (!annStore) { try { annStore = getAnnotationStore(); } catch { annStore = null; } }
     const stored = annStore?.get(rec.id);
     dbg.event("showPreviewViewer", "▶ 批注预览卡路径", { id: rec?.id, cfi: rec?.cfi, classify: stored ? classifyAnnotation(stored) : "?" });
@@ -10937,12 +11006,14 @@ import { getLogger } from "../core/logger.ts";
       : { x: (readerViewEl?.clientWidth ?? window.innerWidth) / 2, y: 80, place: "below" as ToolbarPlace };
     const annStyle = ANNOTATION_STYLES[style] || { label: t("直线") };
     traceNoteOpen("viewer-preview");
+    noteEditFromViewer = false; // 新开一张卡 ⇒ 归零「从速览卡进入编辑」的标记
     noteEditor = {
       visible: true, x: pos.x, y: pos.y, mode: "preview",
       id: rec.id, cfi: rec.cfi,
       text, note, style, color, group, time, labels,
       styleLabel: t(annStyle.label),
       place: pos.place,
+      peek: !!opts?.peek,
     };
     void beginNoteCardLayout();
   }
@@ -11045,6 +11116,7 @@ import { getLogger } from "../core/logger.ts";
       : { x: (readerViewEl?.clientWidth ?? window.innerWidth) / 2, y: 80, place: "below" as ToolbarPlace };
     const annStyle = ANNOTATION_STYLES[style] || { label: t("直线") };
     traceNoteOpen("viewer-highlight");
+    noteEditFromViewer = false;
     noteEditor = {
       visible: true, x: pos.x, y: pos.y, mode: "highlight",
       id: rec.id, cfi: rec.cfi,
@@ -11076,6 +11148,8 @@ import { getLogger } from "../core/logger.ts";
   /** 关闭统一批注浮层 */
   function closeNoteEditor() {
     traceNoteClose("explicit-closeNoteEditor");
+    noteEditFromViewer = false;
+    noteMenuOpen = false;
     noteEditor = { ...noteEditor, visible: false, mode: "create", id: null, place: "below" };
   }
 
@@ -11105,7 +11179,7 @@ import { getLogger } from "../core/logger.ts";
   /**
    * 卡内原生工具栏的保留项：只留最常用的行内格式。
    * 刻意排除 text（文字颜色）/ a（链接）/ block-ref —— 它们会再开一个
-   * `.protyle-util` 二级浮层，400px 卡片里没地方放；
+   * `.protyle-util` 二级浮层，430px 卡片里没地方放；
    * 也排除 block-type / format-painter 等 lite 模式本就会被过滤的项。
    */
   const NOTE_PROTYLE_TOOLBAR = ["strong", "em", "u", "s", "mark", "|", "code", "clear"];
@@ -11138,6 +11212,127 @@ import { getLogger } from "../core/logger.ts";
     if (!noteCardBox.ready || noteCardBox.left !== left || noteCardBox.top !== top) {
       noteCardBox = { left, top, ready: true };
     }
+    // 小啾啾落点：跟着锚点走，夹在圆角内侧（15 圆角 + 尖片半宽 7 ≈ 22）
+    const tail = Math.round(Math.min(Math.max(noteEditor.x - off.left - left, 22), w - 22));
+    if (tail !== noteTailX) noteTailX = tail;
+  }
+
+  /* ============================================================
+   * 2026-12-08 · 速览卡 ⇄ 编辑态：同骨架 morph
+   * ------------------------------------------------------------
+   * 点速览卡上的「编辑」后，同一张卡从锚点边长高成编辑态：引用行与
+   * 正文元素零位移（mode 从 preview 翻 create，id 不变 ⇒ Protyle action
+   * 不会重挂），工具条从 0 高展开。
+   * 🔴 卡片根元素禁 transform / filter / contain（Protyle 浮动栏是 fixed），
+   *    所以只能补间 height/top；ResizeObserver 也必须在补间期间停手，
+   *    否则它按中间帧高度重锚，会把动画拽走。
+   * ============================================================ */
+  let noteMorphing = false;
+  /**
+   * 这次编辑是不是从速览卡「编辑」进去的（2026-12-08）。
+   *
+   * 决定保存后的去向：从速览卡进来的 → 保存后**回到速览态、不关卡片**
+   * （用户刚在这里读批注，改完还想接着读）；新建 / 从侧栏点进来的 → 保存后关卡片（老行为）。
+   * 取消/✕ 一律关卡片（放弃改动，与老行为一致，不做「还原正文」那套假保存）。
+   */
+  let noteEditFromViewer = false;
+
+  async function onNoteEditFromViewer() {
+    const el = noteEditorEl;
+    if (!el || noteMorphing || isNoteSheet() || !noteEditor.id) return;
+    noteMorphing = true;
+    cancelPeekClose();
+    closeNoteFolds();
+    closeNoteMenu();
+    noteEditFromViewer = true;
+    // 纯高亮（没有正文行）切 create 时正文元素是新建的，补间结束后得主动聚焦
+    const fromHighlight = noteEditor.mode === "highlight";
+
+    const h0 = el.offsetHeight;
+    const top0 = noteCardBox.top;
+    const place = noteEditor.place;
+    el.classList.add("is-morphing");
+
+    // 先无过渡切态量目标高度：is-morphing 关掉了工具条自身的高度过渡，
+    // 量到的就是终态高度，不是中间帧。
+    noteEditor = { ...noteEditor, mode: "create", peek: false };
+    await tick();
+    if (!noteEditorEl || !noteEditor.visible) {
+      noteMorphing = false;
+      el.classList.remove("is-morphing");
+      return;
+    }
+    const h1 = el.offsetHeight;
+    const delta = h1 - h0;
+    // 锚点边固定：above 的下边、below 的上边、left/right 的竖直中点都不动
+    let top1 = top0;
+    if (place === "above") top1 = top0 - delta;
+    else if (place === "left" || place === "right") top1 = top0 - delta / 2;
+
+    el.style.height = h0 + "px"; // tick 之后设，避免被 Svelte 重写 style 冲掉
+    void el.offsetHeight;        // 强制回流，钉住起点
+    let anim: Animation | null = null;
+    try {
+      anim = el.animate(
+        [{ height: h0 + "px", top: top0 + "px" }, { height: h1 + "px", top: top1 + "px" }],
+        { duration: 240, easing: "cubic-bezier(.22,.61,.36,1)", fill: "both" },
+      );
+    } catch {
+      noteCardBox = { ...noteCardBox, top: top1 };
+      el.style.height = "";
+      el.classList.remove("is-morphing");
+      noteMorphing = false;
+      return;
+    }
+    let finished = false;
+    const finish = async () => {
+      if (finished) return;
+      finished = true;
+      // 顺序不能反：先让 Svelte 把 style.top 写成终值，再撤 WAAPI，
+      // 否则 cancel 的一瞬间会闪回起点坐标。
+      noteCardBox = { ...noteCardBox, top: top1 };
+      await tick();
+      try { anim?.cancel(); } catch { /* 已结束 */ }
+      el.style.height = "";
+      el.classList.remove("is-morphing");
+      noteMorphing = false;
+      layoutNoteCard(); // 补间结束再交给重锚做最终夹紧
+      // 只有当正文行「刚刚出现」时才主动聚焦（纯高亮 → 批注）。
+      // preview → create 不聚焦：用户是点正文进来的，光标已经在他点的位置上，
+      // 再 focus 一次会把光标/选区重置到别处。
+      if (fromHighlight) requestAnimationFrame(() => noteProtyle?.focus());
+    };
+    anim.onfinish = () => void finish();
+    // 页面切后台 / 动画被系统取消时 onfinish 可能不来，兜底收尾
+    setTimeout(() => void finish(), 320);
+  }
+
+  /**
+   * 速览态「点一下正文」= 想改（2026-12-08）。
+   *
+   * 用 down/up 两点位移判定「点按」而不是「拖选」：用户划词要加粗时也会落一次 click，
+   * 若在 click 上直接切编辑态，补间结束的 focus 会把选区冲掉、格式栏流程被打断。
+   * 位移超过 4px 一律按拖选处理（与触屏手势的 slop 同源）。
+   */
+  let noteDownPt: { x: number; y: number } | null = null;
+
+  function onNoteCardPointerDown(e: PointerEvent) {
+    noteDownPt = null;
+    if (!isNoteViewer || !noteEditor.id || noteEditor.peek || noteMorphing || isNoteSheet()) return;
+    const t = e.target as Element | null;
+    if (!t?.closest?.(".reader-note-protyle")) return;
+    noteDownPt = { x: e.clientX, y: e.clientY };
+  }
+
+  function onNoteCardPointerUp(e: PointerEvent) {
+    const start = noteDownPt;
+    noteDownPt = null;
+    if (!start) return;
+    if (!isNoteViewer || !noteEditor.id) return;
+    const t = e.target as Element | null;
+    if (!t?.closest?.(".reader-note-protyle")) return;
+    if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 4) return;
+    void onNoteEditFromViewer();
   }
 
   /* 2026-11-19 P2-13：批注卡尺寸观察的 rAF 节流手柄。
@@ -11158,6 +11353,7 @@ import { getLogger } from "../core/logger.ts";
   /** 卡片打开后：先给预估落点（防首帧跳 0,0），下一帧按实测尺寸重锚并持续观察。 */
   async function beginNoteCardLayout() {
     noteLayoutSeq++;
+    closeNoteMenu(); // 换一张卡/重开同一张卡时，上一张的 ⋯ 菜单不能跟着过来
     const seq = noteLayoutSeq;
     stopNoteCardObserver();
     // 2026-12-06：面板形态没有「锚点」可算 —— 直接标记就绪，省掉 4 帧等尺寸的等待
@@ -11185,6 +11381,7 @@ import { getLogger } from "../core/logger.ts";
     layoutNoteCard();
     try {
       noteCardRO = new ResizeObserver(() => {
+        if (noteMorphing) return; // morph 补间期间按中间帧重锚会把动画拽走
         if (noteRoRaf) return; // 本帧已排队，忽略这一批
         noteRoRaf = requestAnimationFrame(() => {
           noteRoRaf = 0;
@@ -12895,6 +13092,9 @@ import { getLogger } from "../core/logger.ts";
     view.addEventListener("draw-annotation", onDrawAnnotation);
     // 点击已有高亮/直线/波浪线 → 弹查看卡
     view.addEventListener("show-annotation", onShowAnnotation);
+    // 2026-12-08：Shift + 悬浮批注 → 轻量预览卡（只对「有笔记的批注」生效）
+    view.addEventListener("hover-annotation", onHoverAnnotation);
+    view.addEventListener("hover-annotation-end", closePeekSoon);
     // 脚注：监听可取消的 link 事件，命中脚注引用则阻止 foliate 跳转并弹气泡展示
     view.addEventListener("link", onBookLink);
     // 2026-08-25 滚动/翻页跟随：foliate 内容在 iframe 内滚动时选区矩形随之变化，
@@ -12934,6 +13134,8 @@ import { getLogger } from "../core/logger.ts";
     view.removeEventListener("create-overlay", onCreateOverlay);
     view.removeEventListener("draw-annotation", onDrawAnnotation);
     view.removeEventListener("show-annotation", onShowAnnotation);
+    view.removeEventListener("hover-annotation", onHoverAnnotation);
+    view.removeEventListener("hover-annotation-end", closePeekSoon);
     view.removeEventListener("link", onBookLink);
     view.removeEventListener("relocate", onRelocate);
     if (visibilityObserver) {
@@ -13882,6 +14084,112 @@ import { getLogger } from "../core/logger.ts";
     }
   }
 
+  /* ============================================================
+   * 2026-12-08 Shift + 悬浮预览批注
+   * ------------------------------------------------------------
+   * 触发链：EPUB = foliate 的 hover-annotation；PDF = PdfTextHlLayer.onAnnotHover。
+   * 只对「有笔记的批注」生效 —— 纯高亮没有可展示内容，点击仍进编辑工具栏。
+   * 卡片复用 showPreviewViewer（mode:"preview"），只加 peek 标记隐藏操作行。
+   *
+   * 收起策略：Shift 松开 / 离开高亮 / 离开卡片 → 延迟 120ms 关。
+   * 延迟是必要的：从高亮移向卡片时，指针会先离开 iframe 再进入卡片，
+   * 立即关会「想点卡片却先消失」；卡片的 mouseenter 负责取消这个计时。
+   *
+   * 边界：正在写批注（create/edit）时绝不抢；手机没有 hover 语义直接不装。
+   * ============================================================ */
+  let peekCloseTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function cancelPeekClose() {
+    if (peekCloseTimer) { clearTimeout(peekCloseTimer); peekCloseTimer = null; }
+  }
+
+  function closePeekSoon() {
+    if (!noteEditor.peek) return;
+    cancelPeekClose();
+    peekCloseTimer = setTimeout(() => {
+      peekCloseTimer = null;
+      if (noteEditor.peek) noteEditor = { ...noteEditor, visible: false, mode: "create", id: null, peek: false };
+    }, 120);
+  }
+
+  /** 由 foliate 的 value 反查批注记录（快路径 + getByBook 宽松匹配；不做 ghost 兜底） */
+  function resolveAnnotationRec(value: string): { id: string; cfi: string; color: string } | null {
+    const isNoteBadge = value.startsWith(NOTE_KEY_PREFIX);
+    const raw = isNoteBadge ? value.slice(NOTE_KEY_PREFIX.length) : value;
+    const fast = annByValue.get(raw);
+    if (fast?.id) return fast;
+    if (!annStore || !bookId) return null;
+    const norm = (s: string) => String(s || "").replace(/^epubcfi\(/i, "").replace(/\)+$/, "");
+    const target = norm(raw);
+    const byBook = annStore.getByBook(bookId);
+    const hit =
+      byBook.find((it: any) => norm(it.cfi) === target) ||
+      byBook.find((it: any) => {
+        const a = norm(it.cfi);
+        return a && (a.startsWith(target) || target.startsWith(a));
+      });
+    if (!hit?.id) return null;
+    const rec = { id: hit.id, cfi: hit.cfi ?? "", color: hit.color ?? "" };
+    annByValue.set(raw, rec);
+    return rec;
+  }
+
+  /** foliate 的 rect 是 iframe 内坐标 → 加上 frame 偏移变主文档视口坐标 */
+  function annotationRectToViewport(rect: SelRect, index?: number): SelRect {
+    try {
+      for (const c of view?.renderer?.getContents?.() ?? []) {
+        if (index !== undefined && c.index !== index) continue;
+        const f = (c?.doc?.defaultView as any)?.frameElement as HTMLElement | null;
+        if (!f) continue;
+        const fr = f.getBoundingClientRect();
+        return {
+          left: rect.left + fr.left,
+          top: rect.top + fr.top,
+          right: rect.right + fr.left,
+          bottom: rect.bottom + fr.top,
+        };
+      }
+    } catch (__swallowErr) {
+      logSwallow(__swallowErr, "ReaderView · annotationRectToViewport", "debug");
+    }
+    return rect;
+  }
+
+  /** 悬浮预览统一入口：EPUB / PDF 共用 */
+  function hoverPreviewAnnotation(payload: { rec: { id: string; cfi: string; color: string }; rect: SelRect | null }) {
+    if (isMobile()) return;                       // 手机没有 hover 语义
+    if (settings?.noteHoverPeek === false) return; // 用户关掉了
+    // 不抢正在写的卡片：create / edit 时悬浮只认原卡片
+    if (noteEditor.visible && (noteEditor.mode === "create" || noteEditor.mode === "edit")) return;
+    if (!annStore) { try { annStore = getAnnotationStore(); } catch { annStore = null; } }
+    const stored = annStore?.get(payload.rec.id);
+    if (!stored || stored.deletedAt) return;
+    if (isPureHighlight(stored)) return;           // 纯高亮：不弹空卡
+    cancelPeekClose();
+    // 已经停在这条批注的 peek 卡上 → 不重弹，避免连续移动时反复布局
+    if (noteEditor.peek && noteEditor.visible && noteEditor.id === payload.rec.id) return;
+    showPreviewViewer(payload.rec, payload.rect, { peek: true });
+  }
+
+  function onHoverAnnotation(e: any) {
+    const { value, index } = e.detail ?? {};
+    if (!value) return;
+    const rec = resolveAnnotationRec(String(value));
+    if (!rec) return;
+    const rect = e.detail?.rect ? annotationRectToViewport(e.detail.rect as SelRect, index) : null;
+    hoverPreviewAnnotation({ rec, rect });
+  }
+
+  function onPdfAnnotHover(payload: { annId: string; x: number; y: number; rect: SelRect }) {
+    if (!payload?.annId) return;
+    const rec = annStore?.get(payload.annId);
+    if (!rec) return;
+    hoverPreviewAnnotation({
+      rec: { id: rec.id, cfi: rec.cfi || "", color: rec.color || "" },
+      rect: payload.rect,
+    });
+  }
+
   /** 持久化一条书籍批注 + 在 foliate 中渲染高亮（直接接收 style/color/type） */
   async function saveHighlight(
     cfi: string,
@@ -14015,6 +14323,7 @@ import { getLogger } from "../core/logger.ts";
     const pure = isPureHighlight(stored);
     const annStyle = ANNOTATION_STYLES[style] || { label: t("直线") };
     traceNoteOpen("editFromRecord");
+    noteEditFromViewer = false; // 从侧栏/工具栏进编辑 ⇒ 保存后仍按老行为关卡片
     noteEditor = {
       visible: true, x: pos.x, y: pos.y, mode: "create",
       id: stored.id, cfi,
@@ -14076,6 +14385,7 @@ import { getLogger } from "../core/logger.ts";
       ex = pos.x; ey = pos.y; place = pos.place;
     }
     traceNoteOpen("create");
+    noteEditFromViewer = false;
     noteEditor = {
       visible: true,
       x: ex,
@@ -14135,12 +14445,12 @@ import { getLogger } from "../core/logger.ts";
     }
   }
 
-  // 查看气泡「复制」：复制原文摘录
+  // 查看气泡「复制」：复制原文摘录。
+  // 2026-12-08：不再顺手关卡片 —— 只是复制一段文字，把卡关掉会让人措手不及。
   async function onViewerCopy() {
     const text = (noteEditor.text || "").trim();
     if (!text) return;
     flushNoteEditBeforeClose();
-    closeNoteEditor();
     if (await writeClipboard(text)) toast(t("已复制"));
   }
 
@@ -14153,6 +14463,15 @@ import { getLogger } from "../core/logger.ts";
     if (await writeClipboard(md)) toast(t("已导出批注到剪贴板"));
   }
 
+  /** ⋯ 菜单里的复制/导出：先收菜单再执行（菜单盖在卡片上，执行后留在原地） */
+  function onMenuCopy() {
+    closeNoteMenu();
+    void onViewerCopy();
+  }
+  function onMenuExport() {
+    closeNoteMenu();
+    void onViewerExport();
+  }
   /** 共享：软删除一条标注（视觉擦除 + 数据软删 + reconcile），供查看气泡与划词工具栏复用 */
   async function removeAnnotationById(id: string | null, cfi: string): Promise<void> {
     if (!annStore) { try { annStore = getAnnotationStore(); } catch { annStore = null; } }
@@ -14189,13 +14508,27 @@ import { getLogger } from "../core/logger.ts";
     } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · nc", "debug"); }
   }
 
-  // 查看态「删除」
+  /**
+   * 删除这条批注（编辑态垃圾桶 / 手机面板图标共用）。
+   *
+   * 2026-12-08：补一次回读校验。软删除是「置 deletedAt」，`remove()` 找不到 id 时返回 false
+   * 且**静默**返回 —— 过去无论成功与否都 toast「已删除」，用户看到的可能是假成功
+   * （这正是「点了删除没效果」的另一半：数据没删，提示却说删了）。
+   * 现在只有真的带上 deletedAt（或本来就拿不到 store）才报成功。
+   */
   async function onViewerDelete() {
     const id = noteEditor.id;
     const cfi = noteEditor.cfi;
     closeNoteEditor();
+    if (!id) {
+      // 新建但还没落库的卡片：没有记录可删，只擦一段可能存在的视觉
+      if (cfi) await removeAnnotationById(null, cfi);
+      return;
+    }
     await removeAnnotationById(id, cfi);
-    toast(t("已删除"));
+    const rec: any = annStore?.get(id);
+    const gone = !annStore || !rec || !!rec.deletedAt;
+    toast(gone ? t("已删除") : t("删除失败，请重试"));
   }
 
   // 统一批注浮层保存（create 新增 type='annotate'；edit 更新已有记录 id 存在）
@@ -14224,6 +14557,16 @@ import { getLogger } from "../core/logger.ts";
         await eraseAnnotationVisual(cfi);
         await addReaderAnnotation({ id, cfi, color, style, note: noteVal });
         annByValue.set(cfi, { id, cfi, color });
+      }
+      // 2026-12-08：从速览卡「编辑」进来的 → 保存后**回速览态，不关卡片**。
+      // 用户在这个位置本来就在读这条批注，改完接着读；把卡片关掉等于强迫他再点一次。
+      // 其余路径（新建 / 侧栏点进来）保持老行为：保存即关。
+      if (noteEditFromViewer) {
+        noteEditFromViewer = false;
+        noteEditor = { ...noteEditor, mode: "preview", peek: false, note: noteVal, time: fmtTime(new Date().toISOString()) };
+        traceNoteClose("save-update-in-place");
+        toast(t("已更新批注"));
+        return;
       }
       traceNoteClose("save-update");
       noteEditor = { ...noteEditor, visible: false, mode: "create", id: null };
@@ -14258,9 +14601,11 @@ import { getLogger } from "../core/logger.ts";
     }
   }
 
-  // 批注浮层：取消
+  // 批注浮层：取消（放弃本次改动并关卡片；从速览卡进来的也一样 —— 不做「假保存」）
   function onNoteCancel() {
     traceNoteClose("cancel");
+    noteEditFromViewer = false;
+    closeNoteMenu();
     noteEditor = { ...noteEditor, visible: false, mode: "create", id: null };
     closeSelToolbar();
   }
@@ -17612,6 +17957,8 @@ import { getLogger } from "../core/logger.ts";
         pendingUndo={!!pendingDelete}
         onUndoDelete={undoDelete}
         onAnnotClick={onPdfAnnotClick}
+        onAnnotHover={onPdfAnnotHover}
+        onAnnotHoverEnd={closePeekSoon}
         bind:this={pdfHlLayerComp}
       />
       {#if pdfRectMode}
@@ -18097,7 +18444,7 @@ import { getLogger } from "../core/logger.ts";
   {/if}
 
   <!-- 2026-10-08 重写：紧凑横向卡片 + 样式/色板折叠悬浮
-       · 宽度 268 → 400（NOTE_CARD_W，与 positionPopupNear 共用）
+       · 宽度 268 → 400 → 460 → 430（NOTE_CARD_W，与 positionPopupNear 共用）
        · **三行**横排：原文 / 工具条（含取消·保存）/ 输入区
          （原为四行，取消·保存与快捷键提示独占一行 —— 「间隔过大」的根因，
            2026-10-08 已把它们并入工具条并删掉快捷键提示行）
@@ -18209,10 +18556,16 @@ import { getLogger } from "../core/logger.ts";
       class:place-left={noteEditor.place==='left'}
       class:place-right={noteEditor.place==='right'}
       class:measuring={!noteAsSheet && !noteCardBox.ready}
+      class:peek={noteEditor.mode === "preview" && noteEditor.peek === true}
+      class:note-editing={!isNoteViewer}
       bind:this={noteEditorEl}
-      style={noteAsSheet ? "" : `left:${noteCardBox.left}px;top:${noteCardBox.top}px`}
+      style={noteAsSheet ? "" : `left:${noteCardBox.left}px;top:${noteCardBox.top}px;--note-tail-x:${noteTailX}px`}
       on:click={onNoteCardClick}
+      on:pointerdown={onNoteCardPointerDown}
+      on:pointerup={onNoteCardPointerUp}
       on:focusout={onNoteFocusOut}
+      on:mouseenter={cancelPeekClose}
+      on:mouseleave={closePeekSoon}
     >
       <!-- 抓手：只在面板形态渲染（气泡没有「往下拉」这个语义）。
            面板本体不做 transform，只让小条跟手 + 蒙版变淡。 -->
@@ -18227,9 +18580,22 @@ import { getLogger } from "../core/logger.ts";
           on:pointercancel={onNoteGrabUp}
         ><i></i></div>
       {/if}
+      <!-- 2026-12-08 通栏竖条（气泡形态）：4px，颜色 = 批注色混文字色，顶部实底部渐隐。
+           绝对定位 ⇒ 不占流（卡片 padding-left 20px 留给它）。
+           ⚠️ 不借卡片 ::before/::after —— 那两层分别给了毛玻璃与四向小三角。
+           ⚠️ z-index 高于 ::after：place-right 时白色小三角的左半会被竖条压住，
+              视觉上像「从色条里探出的箭头」，不必再给三角单独取色。
+           手机面板不画（它有一道自己的竖线在引用行上）。 -->
+      {#if !noteAsSheet}
+        <span class="reader-note-bar" style="--nc:{noteEditor.color}" aria-hidden="true"></span>
+      {/if}
+
       <!-- 行 1 · 原文引用 + 时间（单行省略，不撑高卡片） -->
       <div class="reader-note-row-top">
-        <div class="reader-note-excerpt" title={noteEditor.text}>
+        <!-- --nc 挂在本行：引用行不用它上色（竖条已经在卡片上了），
+             留给「行内任何需要批注色的细节」。卡片根 style 不能动 ——
+             气泡分支的 left/top 与面板分支的「style 留空」都有测试守着。 -->
+        <div class="reader-note-excerpt" style="--nc:{noteEditor.color}" title={noteEditor.text}>
           {noteEditor.text || t("（无原文）")}
         </div>
         {#if noteEditor.time}
@@ -18237,8 +18603,12 @@ import { getLogger } from "../core/logger.ts";
         {/if}
       </div>
 
-      <!-- 行 2 · 工具条：左边折叠触发器，右边图标操作 -->
+      <!-- 行 2 · 操作行（恒高 27px ⇒ 速览 ⇄ 编辑切换时卡片高度不跳）。
+           气泡形态：速览 = 「⋯ + 编辑」；编辑 = 5 色点 │ 3 样式 │ ⋯ │ ✕ ✓。
+           手机面板仍是「引用 → 工具行 → 输入区」的贴底形态，控件沿用折叠触发器
+           （32px 触控目标，v0.15.4 与 Readest 对齐的那套，不参与这次改版）。 -->
       <div class="reader-note-tools">
+        {#if noteAsSheet}
         <!-- 折叠 · 样式选择（3 项） -->
         <div class="reader-note-fold-wrap">
           <button
@@ -18337,6 +18707,88 @@ import { getLogger } from "../core/logger.ts";
             <span class="reader-note-ico">{@html SEL_ICONS.trash}</span>
           </button>
         {/if}
+        {:else if isNoteViewer}
+          <!-- 速览态：只有一个「编辑」入口 + 一个 ⋯（复制/导出/删除收进菜单）。
+               点「编辑」= 原地长成编辑态（同一张卡、同一个 Protyle 宿主）。 -->
+          <span class="reader-note-spacer"></span>
+          <button
+            class="reader-note-act"
+            data-tip={t("更多")}
+            aria-label={t("更多")}
+            aria-expanded={noteMenuOpen}
+            on:click|stopPropagation={toggleNoteMenu}
+          >
+            <span class="reader-note-ico">{@html SEL_ICONS.menu}</span>
+          </button>
+          {#if noteEditor.id}
+            <button
+              class="reader-note-edit-cta"
+              data-tip={t("编辑批注")}
+              aria-label={t("编辑批注")}
+              on:click|stopPropagation={onNoteEditFromViewer}
+            >
+              <span class="reader-note-ico">{@html SEL_ICONS.edit}</span>
+              <span>{noteEditor.note ? t("编辑") : t("写批注")}</span>
+            </button>
+          {/if}
+        {:else}
+          <!-- 编辑态：色点直排（5 色）+ 3 个样式键，一眼可选，不再套折叠气泡。
+               色点/样式点下去即时生效（applyViewerColor/Style 会就地重绘 + 落库）。
+               ⚠️ 这一行高度恒定 27px，与速览态那条 CTA 行等高 ⇒ 切换零跳位。 -->
+          <div class="reader-note-sws">
+            {#each WHALE_COLORS as c}
+              <button
+                class="reader-note-sw"
+                class:on={c.value === noteEditor.color}
+                style="--sc:{c.value}"
+                data-tip={t(c.name)}
+                aria-label={t(c.name)}
+                on:click={() => onPickPanelColor(c.value)}
+              ></button>
+            {/each}
+          </div>
+          <span class="reader-note-sep" aria-hidden="true"></span>
+          <div class="reader-note-styles">
+            {#each ANNOTATION_PANEL_STYLES as s}
+              <button
+                class="reader-note-st"
+                class:on={s === noteEditor.style}
+                style="--nc:{noteEditor.color}"
+                data-tip={ANNOTATION_STYLES[s].label + '：' + ANNOTATION_STYLES[s].hint}
+                aria-label={ANNOTATION_STYLES[s].label}
+                on:click={() => onPickPanelStyle(s)}
+              >
+                <span class="reader-style-glyph style-{s}" style="--sc:{noteEditor.color}">A</span>
+              </button>
+            {/each}
+          </div>
+          <span class="reader-note-spacer"></span>
+          <button
+            class="reader-note-act"
+            data-tip={t("更多")}
+            aria-label={t("更多")}
+            aria-expanded={noteMenuOpen}
+            on:click|stopPropagation={toggleNoteMenu}
+          >
+            <span class="reader-note-ico">{@html SEL_ICONS.menu}</span>
+          </button>
+          <span class="reader-note-sep" aria-hidden="true"></span>
+          <!-- 2026-12-08：这个位置原来是「✕ 取消」，用户要求改成删除。
+               取消不再占按钮 —— 点卡片外面就是取消（父容器 mousedown 会关卡片，
+               且 isNoteViewer=false 时 flushNoteEditBeforeClose 早返回 ⇒ 改动直接丢弃）。
+               图标换成垃圾桶并染危险色：叉号 + 红色会被读成「关闭」，不是「删除」。 -->
+          <button
+            class="reader-note-act danger"
+            data-tip={t("删除这条批注")}
+            aria-label={t("删除这条批注")}
+            on:click={onViewerDelete}
+          >
+            <span class="reader-note-ico">{@html SEL_ICONS.trash}</span>
+          </button>
+          <button class="reader-note-act primary" data-tip={t("保存")} aria-label={t("保存")} on:click={onNoteSave}>
+            <span class="reader-note-ico">{@html SEL_ICONS.confirm}</span>
+          </button>
+        {/if}
       </div>
 
       <!-- 行 3 · 笔记正文（有笔记才显示；纯高亮态没有笔记 => 这一行不出现）
@@ -18347,9 +18799,29 @@ import { getLogger } from "../core/logger.ts";
           class="reader-note-protyle"
           class:viewer={isNoteViewer}
           class:empty={noteProtyleEmpty && !noteProtyleFocused}
+          style="--nc:{noteEditor.color}"
           data-placeholder={t("写点批注…")}
           use:noteProtyleHost={noteEditor.id ?? "create"}
         ></div>
+      {/if}
+
+      <!-- ⋯ 菜单（气泡形态）：复制 / 导出 / 删除。放在卡片根而不是工具行里 ——
+           工具行有两个分支（速览 / 编辑）各有一个 ⋯ 按钮，菜单只有这一份，
+           靠 CSS 钉在卡片右下角弹出（两个按钮的位置几乎重合，视觉上无差别）。
+           手机面板仍用原来的图标组，不需要菜单。 -->
+      {#if !noteAsSheet && noteMenuOpen}
+        <div class="reader-note-menu" role="menu">
+          <!-- 2026-12-08：删除从这里移出（改由编辑态的垃圾桶按钮承担，一步直达）。
+               菜单内的二次确认视图随之删除 —— 它当时是「点删除没反应」的现场：
+               点了之后只把菜单换成一行小字确认，用户以为没生效。
+               现在菜单是纯只读动作（复制 / 导出），点完即收。 -->
+          <button class="reader-note-menu-item" role="menuitem" on:click={onMenuCopy}>
+            <span class="reader-note-ico">{@html SEL_ICONS.copy}</span>{t("复制原文")}
+          </button>
+          <button class="reader-note-menu-item" role="menuitem" on:click={onMenuExport}>
+            <span class="reader-note-ico">{@html SEL_ICONS.download}</span>{t("导出批注")}
+          </button>
+        </div>
       {/if}
     </div>
   {/if}
@@ -19678,9 +20150,9 @@ import { getLogger } from "../core/logger.ts";
     mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='3'%3E%3Cpath d='M0 2 Q2 0.2 4 2 T8 2' fill='none' stroke='black' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E") repeat-x left bottom / 8px 3px;
   }
 
-  /* 批注卡片（2026-10-08 重写）：紧凑横向卡片
-     原文 / 工具条 / 笔记正文 / 动作 四行横排，宽 400px。
-     ⚠️ width 必须与 JS 的 NOTE_CARD_W（400）一致 —— positionPopupNear 用它算夹紧范围，
+  /* 批注卡片（2026-10-08 重写；2026-12-08 加宽 + 压扁 + 提对比度）：
+     紧凑横向卡片，宽 380px（与 JS 的 NOTE_CARD_W 一致）。
+     ⚠️ width 必须与 NOTE_CARD_W 同步 —— positionPopupNear 用它算夹紧范围，
         两边不同步会导致卡片右边被裁（测试 smoke-note-card.test.mjs 守着这条）。 */
   .reader-note-editor {
     position: absolute;
@@ -19692,23 +20164,42 @@ import { getLogger } from "../core/logger.ts";
        表现为选中文字后格式栏飞到屏幕外 / 贴到卡片边上。
        ⇒ left/top 由 JS 的 layoutNoteCard() 按实测尺寸算；毛玻璃下沉到 ::before。 */
     z-index: 4; /* 高于底部工具栏 */
-    --note-card-w: 400px;
+    --note-card-w: 380px;
     width: var(--note-card-w);
     box-sizing: border-box;
     max-width: calc(100% - 16px); /* 相对容器（reader-view）而非视口，避免侧栏展开时溢出 */
-    padding: 12px 14px;
+    /* 2026-12-08 压扁：上下内边距 13/12 → 10/9，行距 10 → 8。
+       卡片里只有三层（引用 / 正文 / 操作），之前那圈留白让空批注也占 108px 高。 */
+    padding: 11px 13px 6px 18px; /* 左侧多留 5px 给通栏竖条 */
     display: flex;
     flex-direction: column;
     gap: 9px;
-    /* 2026-11-05 配色统一：与划词工具栏共用 --rwd-pop-* 语义令牌。
-       白天 = 主题 surface 94% + 毛玻璃、深色字；夜间 = 恒深色 + 白字。
-       （color-mix 失效时的兜底已下沉到 .reader-view 的令牌定义处。） */
+    /* 2026-12-08 提对比度（用户反馈「和书页糊在一起」）：
+       底色从「surface 94% + 毛玻璃」改成**不透明** surface —— 半透明在浅色书页上
+       等于跟纸同色，只有一条 14% 的细边在撑，远看根本没有卡片轮廓。
+       边缘一起加深到 18%、阴影加一层近距离扩散，浮起感靠「边 + 影」而不是透明。
+       只在本卡片作用域内覆写，划词工具栏 / 其它浮层维持原样（它们是细长条，不需要这么重）。 */
+    --rwd-pop-bg: var(--b3-theme-surface, var(--b3-theme-background, #fff));
+    --rwd-pop-border: color-mix(in srgb, var(--rwd-pop-fg) 18%, transparent);
+    --rwd-pop-shadow: 0 12px 32px rgba(0, 0, 0, 0.15), 0 2px 6px rgba(0, 0, 0, 0.07);
     background: var(--rwd-pop-bg);
     border: 1px solid var(--rwd-pop-border);
-    border-radius: 14px;
+    border-radius: 12px;
     box-shadow: var(--rwd-pop-shadow);
     color: var(--rwd-pop-fg);
     pointer-events: auto;
+  }
+  /* 深色：主题 surface 在真机上不一定跟着变（见 --an-sheet-bg 的踩坑记录），显式写死。 */
+  :global(.b3-theme-dark) .reader-note-editor {
+    --rwd-pop-bg: #1c1d1f;
+    --rwd-pop-border: rgba(255, 255, 255, 0.14);
+    --rwd-pop-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.32);
+  }
+  /* 次要文字（引用行 / 时间 / ⋯ 的默认色）原先是 fg 70%，在纯白卡上偏灰 ⇒ 82%。
+     仍明显弱于正文，但读得清 —— 「对比度不够」里最容易被忽略的一半。
+     只给气泡形态：手机面板是另一套已对齐 Readest 的观感，不跟着动。 */
+  .reader-note-editor:not(.note-sheet) {
+    --rwd-pop-dim: color-mix(in srgb, var(--rwd-pop-fg) 82%, transparent);
   }
   /* 毛玻璃单独一层：只放 backdrop-filter（它会建立 fixed 包含块，必须离开卡片根元素） */
   .reader-note-editor::before {
@@ -19723,39 +20214,56 @@ import { getLogger } from "../core/logger.ts";
   }
   /* 首帧量尺寸前隐身，避免卡片先在预估位置闪一下再跳 */
   .reader-note-editor.measuring { visibility: hidden; }
-  /* 小三角指向选中文本，颜色与卡片底同源（--rwd-pop-bg），
-     否则白天/夜间两套底色下都会出现「三角与卡片不同色」的错位。 */
+  /* 「小啾啾」：指向被选中文本的小尖片。
+     2026-12-08 从「纯色 border 三角」改成「旋转 45° 方块 + 两条描边」——
+     与划词工具栏 `.reader-sel-toolbar::after` 同款（那边 2026-12-01 就改过了）。
+     旧三角是实心卡片色，卡片底换成不透明纯白后，白三角落在米白纸面上只剩 1~2%
+     色差（用户反馈「啾啾好像没有了」），等于没画。
+     几何：10×10 方块转 45° ⇒ 对角线 14px；中心正好压在卡片边线上 ⇒ 露出 7px，
+     内半截被卡片自己的底色盖住，看起来是「从卡片上长出来的」。
+     只留朝外的两条边（1px、卡片同款描边色），另一对必须置 0，否则卡片内部会多出斜线。
+     ⚠️ transform 同时承担居中与旋转，写成 translateX(-50%) rotate(45deg)。 */
   .reader-note-editor::after {
     content: "";
     position: absolute;
-    width: 0;
-    height: 0;
-    border: 7px solid transparent;
+    width: 10px;
+    height: 10px;
+    box-sizing: border-box;
+    background: var(--rwd-pop-bg);
     pointer-events: none;
+    z-index: 1; /* 低于通栏竖条(2)：place-right 时看起来像「从色条里探出来的箭头」 */
   }
+  /* 顺时针 45° 后：上边 → 右上斜边、右边 → 右下斜边、下边 → 左下斜边、左边 → 左上斜边。
+     ⇒ 朝下的尖留 [bottom + right]，朝上的尖留 [top + left]，
+       朝右的尖留 [top + right]，朝左的尖留 [bottom + left]。 */
   .reader-note-editor.place-above::after {
-    left: 50%;
-    bottom: -13px;
-    transform: translateX(-50%);
-    border-top-color: var(--rwd-pop-bg);
+    left: var(--note-tail-x, 50%);
+    bottom: -5px;
+    border-right: 1px solid var(--rwd-pop-border);
+    border-bottom: 1px solid var(--rwd-pop-border);
+    transform: translateX(-50%) rotate(45deg);
   }
   .reader-note-editor.place-below::after {
-    left: 50%;
-    top: -13px;
-    transform: translateX(-50%);
-    border-bottom-color: var(--rwd-pop-bg);
+    left: var(--note-tail-x, 50%);
+    top: -5px;
+    border-top: 1px solid var(--rwd-pop-border);
+    border-left: 1px solid var(--rwd-pop-border);
+    transform: translateX(-50%) rotate(45deg);
   }
   .reader-note-editor.place-left::after {
-    right: -13px;
+    left: auto;
+    right: -5px;
     top: 50%;
-    transform: translateY(-50%);
-    border-left-color: var(--rwd-pop-bg);
+    border-top: 1px solid var(--rwd-pop-border);
+    border-right: 1px solid var(--rwd-pop-border);
+    transform: translateY(-50%) rotate(45deg);
   }
   .reader-note-editor.place-right::after {
-    left: -13px;
+    left: -5px;
     top: 50%;
-    transform: translateY(-50%);
-    border-right-color: var(--rwd-pop-bg);
+    border-bottom: 1px solid var(--rwd-pop-border);
+    border-left: 1px solid var(--rwd-pop-border);
+    transform: translateY(-50%) rotate(45deg);
   }
   /* ================================================================
    * 2026-10-08 · 批注卡片内部（四行横排 + 折叠悬浮）
@@ -19767,39 +20275,293 @@ import { getLogger } from "../core/logger.ts";
     align-items: center;
     gap: 8px;
   }
+  /* 2026-12-08 引用行回归「一行小字」：不再套灰底盒子、不再画短色条 ——
+     身份色统一由卡片左缘的通栏竖条承担，卡片里只留三层（引用 → 正文 → 操作）。
+     ⚠️ --nc 仍内联挂在本元素上：气泡形态没别的用处，手机面板那条竖线要它。 */
   .reader-note-excerpt {
     flex: 1;
     min-width: 0; /* 关键：没有它 flex 子项不会收缩，长文会把时间挤出去 */
     box-sizing: border-box; /* 同 input：padding + border 不得撑出容器 */
-    padding: 5px 9px;
-    background: var(--b3-theme-background-light, rgba(0, 0, 0, 0.03));
-    border-radius: 7px;
-    font-size: 12.5px;
-    color: var(--b3-theme-on-background, #222);
+    padding: 0;
+    background: transparent;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--rwd-pop-dim);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .reader-note-time {
     flex-shrink: 0;
-    font-size: 11px;
-    color: var(--b3-theme-on-surface-light, #888);
+    font-size: 10.5px;
+    color: var(--rwd-pop-dim);
+    opacity: 0.75;
     font-variant-numeric: tabular-nums; /* 等宽数字，避免时间跳动时宽度抖动 */
   }
 
-  /* 行 2 · 工具条：左折叠触发器 + 空隙 + 右图标组
+  /* 通栏竖条：颜色 = 批注色 86% + 文字色（深色 94% + 白，黄/绿在暗底也读得出）。
+     2026-12-08 提饱和：72% 在浅底上被白边一衬就发灰，用户反馈「颜色条太浅」。
+     86% 保证「一眼看出是哪条批注」，只留 14% 文字色压住荧光感。
+     linear-gradient 顶部实、中段渐隐 —— 一条实色到底会像「贴了张色纸」。
+     z-index 高于卡片 ::after（小三角）：place-right 时三角左半被竖条压住，
+     视觉上是「从色条里探出的箭头」，不必给三角单独取色。 */
+  .reader-note-bar {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 4px;
+    z-index: 2;
+    border-radius: 12px 0 0 12px;
+    pointer-events: none;
+    --nc-ink: color-mix(in srgb, var(--nc, #62a2ff) 86%, var(--rwd-pop-fg));
+    background: linear-gradient(
+      180deg,
+      var(--nc-ink) 0%,
+      var(--nc-ink) 46%,
+      color-mix(in srgb, var(--nc-ink) 78%, transparent) 82%,
+      transparent 100%
+    );
+    transition: opacity 0.22s var(--reword-ease, ease);
+  }
+  :global(.b3-theme-dark) .reader-note-bar {
+    --nc-ink: color-mix(in srgb, var(--nc, #62a2ff) 94%, #fff);
+  }
+  /* 编辑态：色点与带色 A 已经接管「颜色表达」，竖条退后半步 ——
+     2026-12-08 从 .3 提到 .55：退到 30% 时整条几乎不可见，等于把身份色弄丢了。 */
+  .reader-note-editor.note-editing .reader-note-bar { opacity: 0.55; }
+
+  /* 速览态的编辑入口：文字 + 小图标，靠右，默认低调、悬停整卡才提亮。 */
+  .reader-note-edit-cta {
+    flex: none;
+    appearance: none;
+    border: 0;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 26px;
+    padding: 0 7px;
+    border-radius: 6px;
+    color: var(--rwd-pop-dim);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+    opacity: 0.78;
+    transition: opacity 0.16s, color 0.16s, background 0.16s;
+  }
+  .reader-note-edit-cta :global(svg) { width: 13px; height: 13px; display: block; }
+  .reader-note-editor:hover .reader-note-edit-cta { opacity: 1; }
+  /* 只换颜色：--b3-theme-background-light 在 midnight 主题下与同色底 ΔRGB=0，hover 没反馈 */
+  .reader-note-edit-cta:hover {
+    color: var(--b3-primary, #378add);
+  }
+
+  /* 行 2 · 操作行：左折叠触发器（面板形态）+ 空隙 + 右侧控件组。
      2026-10-08：取消/保存并入后，右侧最多 6 个图标 ⇒ gap 6→5 收紧一档。 */
   .reader-note-tools {
     display: flex;
     align-items: center;
     gap: 5px;
   }
+  /* 2026-12-08：气泡形态的操作行**恒高 27px** —— 速览态放「⋯ + 编辑」、
+     编辑态放「色点 │ 样式 │ ⋯ │ ✕ ✓」，两者同高 ⇒ 切换时卡片高度不跳
+     （这是 morph 能只补间一次就收尾的前提：终态高度差 ≈ 0）。
+     peek（Shift 悬浮预览）收成 0 高，点编辑后原地展开。 */
+  .reader-note-editor:not(.note-sheet) .reader-note-tools {
+    order: 2; /* 同骨架：气泡形态工具条在正文下方；手机面板维持原顺序 */
+    height: 27px;
+    opacity: 1;
+    /* 展开态必须 visible：⋯ 菜单是 absolute，overflow:hidden 会把它裁掉。
+       收起态与补间态才在下面单独改成 hidden。 */
+    overflow: visible;
+    padding-top: 0;
+    border-top: 0;
+    transition: height .24s var(--reword-ease, ease), opacity .18s ease;
+  }
+  /* Shift 悬浮预览：只留「原文 + 时间 + 笔记正文」+ 行 1 的编辑入口。
+     整行收成 0 高（不是 display:none），点编辑后原地展开。 */
+  .reader-note-editor.peek .reader-note-tools {
+    height: 0;
+    opacity: 0;
+    overflow: hidden;
+    padding-top: 0;
+    border-top-color: transparent;
+  }
+  /* 补间期间总高度由 WAAPI 负责，工具条只淡入，避免双重高度动画。
+     小三角同时淡出：is-morphing 要给 overflow:hidden，否则中途内容会溢出。 */
+  .reader-note-editor.is-morphing { overflow: hidden; }
+  .reader-note-editor.is-morphing::after { opacity: 0; }
+  .reader-note-editor.is-morphing .reader-note-tools {
+    overflow: hidden;
+    transition-property: opacity;
+  }
   .reader-note-spacer { flex: 1; }
+
+  /* ================================================================
+   * 2026-12-08 · 编辑态操作行（气泡形态专属）
+   * ----------------------------------------------------------------
+   * 色点直排 + 样式键直排 + ⋯ 菜单 + ✕ ✓，全部 ≤26px、无描边。
+   * 改版前是「2 个折叠触发器 + 7 个描边方块」——一行塞不下、看着像仪表盘。
+   * ⚠️ 手机面板不消费这些类（它那套 32px 方块在 .note-sheet 作用域里）。
+   * ================================================================ */
+  .reader-note-sws {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex: none;
+  }
+  .reader-note-sw {
+    width: 11px;
+    height: 11px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    flex: none;
+    cursor: pointer;
+    background: var(--sc, #62a2ff);
+    transition: transform 0.15s var(--reword-ease, ease), box-shadow 0.18s var(--reword-ease, ease);
+  }
+  .reader-note-sw:hover { transform: scale(1.18); }
+  /* 选中：白色间隙 + 一圈同色描边（不放大太多，5 个点并排会挤） */
+  .reader-note-sw.on {
+    transform: scale(1.18);
+    box-shadow:
+      0 0 0 2px var(--rwd-pop-bg),
+      0 0 0 3.5px color-mix(in srgb, var(--sc) 62%, var(--rwd-pop-fg));
+  }
+
+  .reader-note-styles {
+    display: flex;
+    align-items: center;
+    gap: 1px;
+    flex: none;
+  }
+  .reader-note-st {
+    width: 25px;
+    height: 25px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--rwd-pop-dim);
+    cursor: pointer;
+    display: grid;
+    place-items: center;
+    transition: background 0.16s, color 0.16s;
+  }
+  .reader-note-st .reader-style-glyph { font-size: 11.5px; line-height: 1; }
+  .reader-note-st:hover {
+    background: color-mix(in srgb, var(--rwd-pop-fg) 8%, transparent);
+  }
+  /* 选中：一层批注色淡底（--nc 由模板内联到按钮上） */
+  .reader-note-st.on {
+    background: color-mix(in srgb, var(--nc, #62a2ff) 16%, transparent);
+  }
+
+  /* 圆图标按钮（⋯ / ✕ / ✓） */
+  .reader-note-act {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--rwd-pop-dim);
+    cursor: pointer;
+    display: grid;
+    place-items: center;
+    transition: background 0.16s, color 0.16s, transform 0.12s var(--reword-ease, ease), filter 0.16s;
+  }
+  .reader-note-act:hover {
+    background: color-mix(in srgb, var(--rwd-pop-fg) 8%, transparent);
+    color: var(--rwd-pop-fg);
+  }
+  .reader-note-act:active { transform: scale(0.93); }
+  .reader-note-act[aria-expanded="true"] {
+    background: color-mix(in srgb, var(--rwd-pop-fg) 10%, transparent);
+    color: var(--rwd-pop-fg);
+  }
+  /* 主操作（保存）：这一行里唯一实心，唯一焦点 */
+  .reader-note-act.primary {
+    color: #fff;
+    background: var(--b3-primary, #378add);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.16);
+  }
+  .reader-note-act.primary:hover {
+    background: var(--b3-primary, #378add);
+    color: #fff;
+    filter: brightness(1.08);
+  }
+  /* 编辑态的「删除」（原 ✕ 取消的位置）：只染图标与 hover 底，
+     不用 --b3-theme-background-light 当交互底色（midnight 主题下与卡片同色，hover 无反馈）。 */
+  .reader-note-act.danger { color: #e5484d; }
+  .reader-note-act.danger:hover {
+    color: #e5484d;
+    background: color-mix(in srgb, #e5484d 12%, transparent);
+  }
+
+  /* ⋯ 菜单：钉在卡片右下角弹出（工具行两个分支各有一个 ⋯，位置几乎重合）。
+     向上展开 —— 卡片多贴在正文中下部，向下会盖住刚读到的那一段。 */
+  .reader-note-menu {
+    position: absolute;
+    right: 12px;
+    /* = 卡片 padding-bottom(12) + 操作行高(27) + gap(10)，正好落在操作行上沿 */
+    bottom: 49px;
+    z-index: 30;
+    min-width: 138px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--b3-theme-background, #fff);
+    border: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.1));
+    box-shadow: 0 12px 32px -10px rgba(15, 23, 42, 0.32), 0 2px 6px rgba(15, 23, 42, 0.08);
+    animation: readerNotePopIn 0.14s cubic-bezier(0.32, 0.72, 0.29, 1);
+  }
+  .reader-note-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 7px 9px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--rwd-pop-fg);
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.14s, color 0.14s;
+  }
+  .reader-note-menu-item:hover { background: color-mix(in srgb, var(--rwd-pop-fg) 8%, transparent); }
+  .reader-note-menu-item.danger { color: #e5484d; }
+  .reader-note-menu-item.danger:hover { background: rgba(229, 72, 74, 0.1); }
+  /* 二次确认视图：一句提示 + 两个并排按钮（不弹系统确认框） */
+  .reader-note-menu-tip {
+    margin: 0;
+    padding: 6px 8px 8px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--rwd-pop-dim);
+  }
+  .reader-note-menu-row { display: flex; gap: 6px; padding: 0 4px 4px; }
+  .reader-note-menu-row .reader-note-menu-item {
+    justify-content: center;
+    padding: 6px 8px;
+    font-size: 11.5px;
+  }
+  .reader-note-menu-item.solid {
+    background: rgba(229, 72, 74, 0.12);
+    color: #e5484d;
+    font-weight: 600;
+  }
+
   /* 竖分隔线：把「内容操作（复制/导出）」与「这张卡的操作（取消/保存/删除）」分开。
      纯装饰，故aria-hidden；flex: none 防止被 flex 压扁。 */
   .reader-note-sep {
     width: 1px;
-    height: 16px;
+    height: 12px;
     flex: none;
     margin: 0 2px;
     background: var(--b3-border-color, rgba(0, 0, 0, 0.1));
@@ -20011,22 +20773,62 @@ import { getLogger } from "../core/logger.ts";
     border-color: var(--b3-primary, #378add);
     background: var(--b3-theme-background, #fff);
   }
-  /* 查看态的正文区：同样可编辑，但不亮聚焦描边 —— 用户不该觉得「进入了编辑模式」 */
-  .reader-note-protyle.viewer:focus-within {
-    border-color: var(--b3-border-color, rgba(0, 0, 0, 0.1));
-    background: var(--b3-theme-background-light, rgba(0, 0, 0, 0.03));
+  /* 2026-12-08：气泡形态连「聚焦」也不许换脸 —— 手机面板要的蓝框/白底留在上面那条，
+     气泡形态一律无框无底（编辑态那条更具体的规则会再叠一层淡批注色）。
+     ⚠️ 原来这里有一条 `.reader-note-protyle.viewer:focus-within`（灰底防蓝框），
+        改版后气泡彻底无框，它连唯一调用方都没了，故一并删除。 */
+  .reader-note-editor:not(.note-sheet) .reader-note-protyle:focus-within {
+    border-color: transparent;
+    background: transparent;
+  }
+  /* 2026-12-08 同骨架：气泡形态的正文不是「蓝框输入框」，也不是一块灰底区域 ——
+     速览态它就是正文本身（无底无边），编辑态才浮起一层淡批注色底。
+     focus 也不亮蓝框：速览 → 编辑时正文一个字都不换脸。
+     手机面板维持原来的输入区外观（见 .note-sheet 段）。 */
+  .reader-note-editor:not(.note-sheet) .reader-note-protyle {
+    order: 1; /* 紧跟引用行；切换时正文不换位置 */
+    min-height: 18px; /* 2026-12-08：22 → 18，空批注不再撑出一块「空输入框」 */
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    transition: background 0.16s linear;
+  }
+  /* 编辑态：淡色底 + 一圈内缩留白；**用等量负 margin 抵消** ——
+     padding 左右各 +9、margin 左右各 −9 ⇒ 内容框宽度与位置都不变，文字零位移。
+     纵向同理（7/−7），所以「点编辑」时整段文字不会上下窜。
+     2026-12-08：底色 5% → 7% 再加一条 1px 内描边 —— 卡片底改成纯白后，
+     一层 5% 淡色在纯白上几乎看不见，输入区边界全靠猜（用户反馈「对比度不够」）。
+     描边用 inset 阴影而不是 border：不占盒模型，切换时依旧零位移。 */
+  .reader-note-editor.note-editing:not(.note-sheet) .reader-note-protyle {
+    padding: 7px 9px;
+    margin: -7px -9px;
+    background: color-mix(in srgb, var(--nc, #62a2ff) 7%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--nc, #62a2ff) 22%, transparent);
+  }
+  .reader-note-editor.note-editing:not(.note-sheet) .reader-note-protyle:focus-within {
+    background: color-mix(in srgb, var(--nc, #62a2ff) 10%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--nc, #62a2ff) 38%, transparent);
   }
   /* 空态占位：Protyle 自己不会给空文档画 placeholder，这里叠一层 */
   .reader-note-protyle.empty::before {
     content: attr(data-placeholder);
     position: absolute;
-    top: 6px;
-    left: 10px;
-    right: 10px;
+    top: 0;
+    left: 0;
+    right: 0;
+    /* 2026-12-08：宿主给的 #888 在纯白卡上只有 ~3.5:1，空批注看着像「灰雾」；
+       用 fg 58% 兜一档（≈4.6:1），仍是明显的次要信息，但读得清。 */
     color: var(--b3-theme-on-surface-light, #888);
+    color: color-mix(in srgb, var(--rwd-pop-fg) 58%, transparent);
     font-size: 13px;
     line-height: 1.65;
     pointer-events: none;
+  }
+  .reader-note-editor.note-editing:not(.note-sheet) .reader-note-protyle.empty::before {
+    top: 7px;
+    left: 9px;
+    right: 9px;
   }
   /* Protyle 内部：清掉思源默认的 min-height / 底色 / 内边距，滚动交给宿主 */
   .reader-note-protyle :global(.protyle) {
@@ -20042,7 +20844,7 @@ import { getLogger } from "../core/logger.ts";
      思源 base.css 给整页文档编辑区叠了三层留白 ——
        .protyle-wysiwyg { padding: 16px 16px 16px 24px }
        .protyle-wysiwyg [data-node-id] { padding: 4px; margin: 2px 0; line-height: 1.625 }
-     它们在整页文档里合适，但套进 400px 批注卡片后会与外壳的 6/10px 相加：
+     它们在整页文档里合适，但套进 430px 批注卡片后会与外壳的 6/10px 相加：
      实测文字距框左 39px、距上 30px，看起来「悬在框中间」而不是从左上开始。
      思源自己的嵌入编辑器也是同样的清零口径（base.css 中 .mindmap-view__content、
      .agent-chat__composer-host 两条先例），所以留白统一归外壳：

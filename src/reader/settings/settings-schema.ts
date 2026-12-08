@@ -1081,6 +1081,17 @@ export const TABS: TabDef[] = [
             ctrl: "switch",
             hint: t("工具栏加一个「搜索」按钮"),
           },
+          {
+            // 2026-12-08：Shift + 悬浮预览批注。
+            // 只对「有笔记的批注」生效（纯高亮没有可看内容，点击仍进编辑工具栏）；
+            // Option 归取词、⌘/Ctrl 归各类操作，Shift 是唯一空位。
+            // 手机没有 hover 语义，整行在移动端隐藏。
+            path: "noteHoverPeek",
+            label: t("悬浮预览批注"),
+            ctrl: "switch",
+            hideInMobile: true,
+            hint: t("按住 Shift 悬停"),
+          },
         ],
       },
       {

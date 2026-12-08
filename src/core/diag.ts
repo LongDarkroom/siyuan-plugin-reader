@@ -19,6 +19,19 @@ import {
   isSoftKeyboardOpen,
   keyboardInset,
 } from "./responsive.ts";
+// 2026-12-08 页宽来源诊断：只读调用 store 的诊断接口，不写任何设置
+import { getGlobalSettingsStore, formatWidthDiag } from "../reader/reader-settings.ts";
+
+function widthDiagLines(): string {
+  const store = getGlobalSettingsStore();
+  if (!store) return "设置 store 未初始化";
+  const out: string[] = [];
+  for (const scope of ["book", "pdf"] as const) {
+    const d = store.getWidthDiag?.(scope);
+    out.push(`${scope}: ${d ? formatWidthDiag(d) : "不可用"}`);
+  }
+  return out.join("\n  ");
+}
 
 /* ------------------------------------------------------------------
  * 【临时诊断 · 2026-12-05】批注卡「键盘弹起后自己收」真机取证
@@ -140,6 +153,7 @@ function collect(): Record<string, string> {
     "innerHeight × visualHeight": safe(() => `${window.innerHeight} × ${visualHeight()}`),
     "批注卡关闭链路": noteTrace.length ? noteTrace.slice(-22).join("\n  ") : "(本次会话没有记录)",
     "手势判定（最近 20 段，末行最新）": formatGestureTrace(),
+    "页宽来源（book / pdf）": safe(() => widthDiagLines()),
   };
 }
 

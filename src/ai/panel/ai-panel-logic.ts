@@ -5,6 +5,7 @@ import {
 } from "./ai-knowledge.ts";
 import { MINDMAP_SYNTAX_HINT } from "./ai-mindmap.ts";
 import { normalizeReadRange, rangeLabel, rangeSpan, type AiReadRange } from "./ai-toc.ts";
+import { headersOf } from "../ai-settings.ts";
 /**
  * AI 阅读面板 · 纯逻辑层（P0）
  * ------------------------------------------------------------------
@@ -614,10 +615,19 @@ export function classifyAiError(raw: unknown): AiErrorInfo {
 }
 
 /** 复制/展示错误时抹掉凭据：已知 Key 全文替换 + 常见前缀与 Bearer 令牌 */
-export function maskApiKeyInText(text: unknown, apiKey?: unknown): string {
+export function maskApiKeyInText(
+  text: unknown,
+  apiKey?: unknown,
+  headers?: Record<string, string> | undefined,
+): string {
   let out = String(text ?? "");
   const key = String(apiKey ?? "").trim();
   if (key.length >= 8) out = out.split(key).join("***");
+  // 自定义请求头的值同样可能是 token（x-api-key / session id），短值不抹免得误伤正文
+  for (const value of Object.values(headers || {})) {
+    const secret = String(value ?? "").trim();
+    if (secret.length >= 6) out = out.split(secret).join("***");
+  }
   return out
     .replace(/\b(sk|ak|pk)-[A-Za-z0-9_-]{6,}/g, "$1-***")
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1***");
@@ -672,6 +682,8 @@ export function buildChatRequestMessages(opts: {
 export interface AiCredentialView {
   baseUrl: string;
   apiKey: string;
+  /** 激活平台的自定义请求头（与 baseUrl/apiKey 同源，避免顶层镜像过期时发错头） */
+  headers?: Record<string, string>;
   model: string;
   models: string[];
   temperature: number;
@@ -698,6 +710,7 @@ export function toAiCredentialView(settings: any): AiCredentialView {
   return {
     baseUrl: String(plat?.baseUrl || settings?.baseUrl || "").trim(),
     apiKey: String(plat?.apiKey || settings?.apiKey || "").trim(),
+    headers: headersOf(plat?.headers && Object.keys(plat.headers).length ? plat.headers : settings?.headers),
     model,
     models: models.map((m: any) => String(m)).filter(Boolean),
     temperature: Number.isFinite(Number(settings?.temperature)) ? Number(settings.temperature) : 0.3,

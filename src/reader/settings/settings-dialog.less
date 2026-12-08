@@ -576,36 +576,6 @@ body.theme--dark :is(.rwd-panel, .cloud-panel) {
 .rw-label { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 /* demo 的行标题是「近黑 + 中等字重」；纯 400 在 14px 下会显得发虚。 */
 .rw-label-text { font-size: var(--rwd-fs-label); font-weight: 500; line-height: 1.4; color: var(--rwd-ink, #e8e8ea); }
-/*
- * 「本机」小标（2026-12-05）：标在设备层字段的标签后面。
- * 用户调完字号发现桌面没变时，这个标签把「有意为之」与「同步坏了」区分开。
- * 用 inline 而不是 flex 项 —— .rw-label-text 内部要能随文字换行，不能整块撑开。
- */
-.rw-device-chip {
-  display: inline-flex;
-  align-items: center;
-  height: 15px;
-  padding: 0 5px;
-  margin-left: 6px;
-  border-radius: 4px;
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-  vertical-align: 1px;
-  color: var(--b3-theme-primary, #3575f0);
-  background: color-mix(in srgb, var(--b3-theme-primary, #3575f0) 14%, transparent);
-}
-/*
- * ⚠️ 文字走伪元素（`content: attr(data-txt)`）而不是元素文本，这是有意的：
- * 「本机」若写进 DOM 文本，就会拼到标签后面（`衬线字体本机`），
- * 而项目里有十余条既有断言是拿 `.rw-label-text` 的 textContent 做**精确匹配**的
- * —— 加一个标就会连带弄红一片（本轮实测红了 smoke-settings-font 两条 +
- * smoke-settings-dialog 一条）。伪元素内容不参与 textContent，视觉不变、断言不伤。
- */
-.rw-device-chip::before {
-  content: attr(data-txt);
-}
 .rw-hint {
   font-size: var(--rwd-fs-hint);
   /* 2026-11-13：ink3 → hint（浅色 6.05:1 / 深色 8:1），12px 正文才达标 */

@@ -21,6 +21,13 @@ export interface AiSettings {
   enabled: boolean;       // 是否启用 AI 精读
   baseUrl: string;        // 基础地址，不含末尾 chat/completions
   apiKey: string;         // 服务商 API Key（Authorization: Bearer）
+  /**
+   * 自定义请求头（2026-12-07）：按平台存，发送时并入 headers。
+   * 部分网关/订阅（OpenCode Go 的 `x-opencode-session`、企业端的 org id、
+   * NewAPI 参数覆盖）不带指定头就直接拒，光有地址和 key 用不了。
+   * 顶层 `headers` 是当前激活平台的镜像，与 baseUrl/apiKey 同一套规则。
+   */
+  headers?: Record<string, string>;
   model: string;          // 模型名（如 gpt-4o-mini / deepseek-chat）
   models: string[];       // 预设模型列表（面板 header 下拉切换用）
   temperature: number;    // 0~2
@@ -203,6 +210,8 @@ export interface AiPlatform {
   name: string;
   baseUrl: string;
   apiKey: string;
+  /** 该平台的自定义请求头（单一真源；顶层 AiSettings.headers 是它的镜像） */
+  headers?: Record<string, string>;
   /** 已启用的模型（面板切换 / 设置表格里编辑的就是它） */
   models: string[];
   /**
@@ -273,11 +282,13 @@ function normalizePlatform(p: any): AiPlatform {
     detectPlatformName(baseUrl) ||
     "我的平台";
   const id = typeof p?.id === "string" && p.id ? p.id : "plat-" + Math.random().toString(36).slice(2, 9);
+  const headers = headersOf(p?.headers);
   return {
     id,
     name,
     baseUrl,
     apiKey: str(p?.apiKey, "").trim(),
+    ...(Object.keys(headers).length ? { headers } : {}),
     models: strArr(p?.models, []),
     modelCatalog: strArr(p?.modelCatalog, []),
     modelParams: modelParamsOf(p?.modelParams),
@@ -290,8 +301,9 @@ function platformFromFlat(r: any): AiPlatform | null {
   const baseUrl = str(r?.baseUrl, "").trim();
   const apiKey = str(r?.apiKey, "").trim();
   const models = strArr(r?.models, []);
+  const flatHeaders = headersOf(r?.headers);
   // 无任何配置（连模型列表都没有）才放弃迁移——只配过模型列表的老用户也不能丢数据
-  if (!baseUrl && !apiKey && !models.length) return null;
+  if (!baseUrl && !apiKey && !models.length && !Object.keys(flatHeaders).length) return null;
   const name = detectPlatformName(baseUrl) || "我的平台";
   const id =
     /siliconflow/.test(baseUrl.toLowerCase()) ? "siliconflow" : "plat-" + Math.random().toString(36).slice(2, 9);
@@ -300,6 +312,7 @@ function platformFromFlat(r: any): AiPlatform | null {
     name,
     baseUrl,
     apiKey,
+    ...(Object.keys(flatHeaders).length ? { headers: flatHeaders } : {}),
     models: strArr(r?.models, []),
     modelParams: modelParamsOf(r?.modelParams),
     fixed: id === "siliconflow",
@@ -569,6 +582,94 @@ function modelParamsOf(v: any): Record<string, ModelParamOverride> {
   return out;
 }
 
+/** 自定义请求头的条数上限（也挡住误粘整段 curl 的情况） */
+const HEADER_MAX_ENTRIES = 16;
+/** 请求头名长度上限 */
+const HEADER_MAX_NAME = 64;
+/** 单个请求头值长度上限 */
+const HEADER_MAX_VALUE = 512;
+/** RFC 7230 token：请求头名只允许这些字符，含空格/冒号的行一律不收 */
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * 浏览器 fetch 的 forbidden header（WHATWG Fetch 规范）：
+ * 直连模式下写了也不生效，只有走内核代理才有效。UI 用它给提示。
+ */
+export const BROWSER_FORBIDDEN_HEADERS: readonly string[] = [
+  "user-agent", "host", "origin", "referer", "cookie", "cookie2",
+  "connection", "content-length", "keep-alive", "te", "trailer",
+  "upgrade", "proxy-authorization", "proxy-authenticate", "date",
+];
+
+/** 请求头名是否是浏览器直连模式下无效的那一类 */
+export function isBrowserForbiddenHeader(name: string): boolean {
+  return BROWSER_FORBIDDEN_HEADERS.includes((name || "").trim().toLowerCase());
+}
+
+/**
+ * 自定义请求头容错归一化：名字合法 + 值非空才收，按大小写不敏感去重（先到先得），
+ * 保留用户原始拼写以便回填编辑。空对象表示「没有自定义头」，与「字段缺失」等价。
+ */
+export function headersOf(v: any): Record<string, string> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out: Record<string, string> = {};
+  const seen = new Set<string>();
+  for (const [rawName, rawValue] of Object.entries(v as Record<string, any>)) {
+    const name = String(rawName || "").trim();
+    if (!name || name.length > HEADER_MAX_NAME || !HEADER_NAME_RE.test(name)) continue;
+    const low = name.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    if (typeof rawValue !== "string" && typeof rawValue !== "number") continue;
+    const value = String(rawValue).trim();
+    if (!value) continue;
+    out[name] = value.slice(0, HEADER_MAX_VALUE);
+    if (Object.keys(out).length >= HEADER_MAX_ENTRIES) break;
+  }
+  return out;
+}
+
+/**
+ * 解析「每行一条 `Key: 值`」的文本框内容（按首个冒号切，值里可以再带冒号）。
+ * `#` 开头行与空行忽略；非法行不静默丢弃，回给调用方做提示。
+ */
+export function parseHeaderLines(text: string): {
+  headers: Record<string, string>;
+  bad: string[];
+} {
+  const headers: Record<string, string> = {};
+  const bad: string[] = [];
+  const seen = new Set<string>();
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s || s.startsWith("#")) continue;
+    const i = s.indexOf(":");
+    if (i < 0) {
+      if (bad.length < 3) bad.push(s.slice(0, 40));
+      continue;
+    }
+    const name = s.slice(0, i).trim();
+    const value = s.slice(i + 1).trim();
+    const low = name.toLowerCase();
+    if (
+      !name || name.length > HEADER_MAX_NAME || !HEADER_NAME_RE.test(name) || !value ||
+      value.length > HEADER_MAX_VALUE || seen.has(low) ||
+      Object.keys(headers).length >= HEADER_MAX_ENTRIES
+    ) {
+      if (bad.length < 3) bad.push(s.slice(0, 40));
+      continue;
+    }
+    seen.add(low);
+    headers[name] = value.slice(0, HEADER_MAX_VALUE);
+  }
+  return { headers, bad };
+}
+
+/** 把已存的请求头还原成文本框内容（顺序与存储一致） */
+export function serializeHeaders(headers?: Record<string, string>): string {
+  return Object.entries(headers || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
+}
+
 /**
  * R2（2026-09-07）：读取当前模型的流式覆写。
  * undefined = 跟随全局（编排层默认「有回调走流式」）；
@@ -647,6 +748,7 @@ export function normalizeAiSettings(raw: any): AiSettings {
     // 单一真源永远是 platforms[activePlatformId]（见 ai-orchestrator.toEngineSettings）。
     baseUrl: (activePlat?.baseUrl || str(r.baseUrl, "")).trim(),
     apiKey: (activePlat?.apiKey || str(r.apiKey, "")).trim(),
+    headers: Object.keys(activePlat?.headers || {}).length ? { ...activePlat!.headers } : headersOf(r.headers),
     // 2026-08-21 精简：chatApi 字段已删除(默认 openai-completion,不再支持多格式选择)
     model: str(r.model, syncedModels[0] || DEFAULT_AI_SETTINGS.model).trim() || syncedModels[0] || DEFAULT_AI_SETTINGS.model,
     models: syncedModels,

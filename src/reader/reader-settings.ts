@@ -25,7 +25,6 @@ export function getGlobalSettingsStore(): ReaderSettingsStore | null {
 
 import { writable, type Writable } from "svelte/store";
 import {
-  pickDeviceFields,
   applyDeviceFields,
   restoreSharedFields,
   seedDeviceOverride,
@@ -522,6 +521,21 @@ export interface ReaderSettings {
    */
   selSearchEnabled?: boolean;
   /**
+   * Shift + 悬浮预览批注（2026-12-08 新增，默认 true）。
+   *
+   * ## 为什么用 Shift 而不是 Option
+   * Option/⌥ 已被即时词典占用（`e.altKey` + caretRangeFromPoint），
+   * ⌘/Ctrl 归缩放、朗读、翻译、搜索；Shift 单独没人用。
+   *
+   * ## 只对「有笔记的批注」生效
+   * 纯高亮没有可看的内容，悬浮弹一张空卡只会挡视线 —— 那条路径仍是点击进编辑工具栏。
+   *
+   * ## 为什么不影响点击
+   * 悬浮只是多一条只读预览路径；点击仍按原逻辑进编辑/查看卡。
+   * 手机没有 hover 语义，本项 hideInMobile。
+   */
+  noteHoverPeek?: boolean;
+  /**
    * 摘录导出目标（2026-10-08 新增）。
    *
    * - `clipboard`：写入系统剪贴板（= 既有 `exportAnnots` 的行为，默认）
@@ -803,6 +817,9 @@ export const READER_DEFAULT_SETTINGS: ReaderSettings = {
   // 2026-11-06：中心点击是第二模式，默认关 —— 主入口是顶部中央的小圆点。
   centerTapChrome: false,
   selSearchEnabled: false,
+  // 2026-12-08：Shift + 悬浮预览批注默认开 —— 不改变点击行为，
+  // 不干扰 Option 取词；觉得误触的用户可在「行为 → 注释工具」关掉。
+  noteHoverPeek: true,
   exportTarget: "clipboard",
   exportDocId: "",
   exportDocTitle: "",
@@ -1902,6 +1919,75 @@ export const FLOW_PRESETS: Record<ReaderFlow, { label: string }> = {
 
 const STORAGE_KEY = "hiword-reader-settings.json";
 
+/* ================= 页宽来源诊断（2026-12-08，只读，不改任何写盘行为） =================
+ * 用户反馈「页宽重启后回默认」。页宽三字段属设备层：新值只写本机 localStorage，
+ * 共享档写盘时被 restoreSharedFields 还原成旧值；重启先读共享档再叠本机层。
+ * 本机层一旦缺失（换 origin / 清缓存 / 重置 / 分片串），就退回共享旧值。
+ * 这里把三层原始值摊开给人看，纯展示 —— 不参与任何设置读写与判定。
+ */
+export type WidthSource = "本机" | "共享" | "默认" | "未知";
+
+export interface WidthSourceDiag {
+  /** 当前分片（book / pdf） */
+  scope: ReaderSettingsScope;
+  /** 当前排版模式对应的生效字段 */
+  field: "layout.widthPct" | "layout.fixedWidthPx";
+  /** 生效值（运行时，用户此刻看到的） */
+  runtime: number | null;
+  /** 共享档里的值（参与思源同步，重启先读它） */
+  shared: number | null;
+  /** 本机覆盖层里的值（localStorage；null = 该分片无记录） */
+  device: number | null;
+  /** 出厂默认 */
+  fallback: number;
+  /** 来源判定 */
+  source: WidthSource;
+  /** 本机层有没有该分片的记录（seed 会写入整份，故几乎总为 true） */
+  deviceScoped: boolean;
+}
+
+/**
+ * 来源判定（纯函数，可单测）。顺序有意义：
+ *   ① 本机值与运行时一致且与共享不同 → 本机改动正盖着共享旧值（最值得让用户看到的状态）
+ *   ② 共享值与运行时一致 → 值来自共享档（含首次播种后的「两层同值」）
+ *   ③ 与出厂默认一致 → 两层都没接管
+ *   ④ 本机值与运行时一致（共享缺失）→ 仍算本机
+ */
+export function classifyWidthSource(
+  runtime: number | null,
+  shared: number | null,
+  device: number | null,
+  fallback: number,
+): WidthSource {
+  if (runtime == null) return "未知";
+  if (device != null && device === runtime && device !== shared) return "本机";
+  if (shared != null && shared === runtime) return "共享";
+  if (runtime === fallback) return "默认";
+  if (device === runtime) return "本机";
+  return "未知";
+}
+
+/** 诊断用的数值文案：null 显示「—」，否则带单位 */
+function diagNum(v: number | null, unit: string): string {
+  return v == null ? "—" : `${v}${unit}`;
+}
+
+/**
+ * 把三层诊断摊成一行人话（中文原文即 key，走 t() 出英文）。
+ * 例：`来源 本机 · 生效 70% · 本机 70% · 共享 80% · 默认 80%`
+ * 供设置面板排版组 note 与环境诊断共用，避免两处口径不一致。
+ */
+export function formatWidthDiag(diag: WidthSourceDiag): string {
+  const unit = diag.field === "layout.fixedWidthPx" ? "px" : "%";
+  return t("来源 {src} · 生效 {cur} · 本机 {dev} · 共享 {shared} · 默认 {def}", {
+    src: t(diag.source),
+    cur: diagNum(diag.runtime, unit),
+    dev: diagNum(diag.device, unit),
+    shared: diagNum(diag.shared, unit),
+    def: diagNum(diag.fallback, unit),
+  });
+}
+
 /**
  * 设置作用域（2026-09-09 P0 设置双分家）：图书阅读器 / PDF 阅读器各一份独立设置。
  * 存储格式 `{ version: 2, book, pdf }`；旧版扁平数据加载时整体归入 book 分片，
@@ -1919,6 +2005,8 @@ export interface ReaderSettingsLike {
   load(): Promise<void>;
   /** 重置为默认（按 scope 重置整份设置；2026-11-03 补进接口 —— 实现早有，此处是调用方唯一入口） */
   resetAll(): void;
+  /** 页宽来源诊断（只读；2026-12-08。可选以免第三方 mock 实现被破坏） */
+  getWidthDiag?(): WidthSourceDiag;
 }
 
 export class ReaderSettingsStore {
@@ -2380,15 +2468,48 @@ export class ReaderSettingsStore {
     return { ...this.slices[scope ?? "book"] };
   }
 
+  /**
+   * 页宽来源诊断（2026-12-08）：把三层原始值摊开，纯只读。
+   * scopeView 调用时用它自己闭包里的 scope；本体直接调用默认 book。
+   * 不写任何字段、不触发 store 推送、不排程保存 —— 纯观察。
+   */
+  getWidthDiag(scope?: ReaderSettingsScope): WidthSourceDiag {
+    const s = scope ?? "book";
+    const mode = this.slices[s]?.layout?.widthMode === "fixed" ? "fixed" : "pct";
+    const field = mode === "fixed" ? "layout.fixedWidthPx" : "layout.widthPct";
+    const key = field.slice("layout.".length) as "widthPct" | "fixedWidthPx";
+    const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+    const runtime = num(this.slices[s]?.layout?.[key]);
+    const shared = num(this.sharedSlices[s]?.layout?.[key]);
+    const override = loadDeviceOverride(s);
+    const device = num(override?.[field]);
+    const fallback = mode === "fixed"
+      ? (READER_DEFAULT_SETTINGS.layout?.fixedWidthPx ?? 720)
+      : (READER_DEFAULT_SETTINGS.layout?.widthPct ?? 80);
+    return {
+      scope: s,
+      field,
+      runtime,
+      shared,
+      device,
+      fallback,
+      source: classifyWidthSource(runtime, shared, device, fallback),
+      deviceScoped: override !== null,
+    };
+  }
+
   /** 更新指定（或默认 book）分片并立即返回新设置；保存防抖 300ms；推送该分片通知订阅者（跨 Tab 同步） */
   update(patch: Partial<ReaderSettings>, scope?: ReaderSettingsScope): ReaderSettings {
     const s = scope ?? "book";
     this.slices[s] = { ...this.slices[s], ...patch };
 
     // 2026-12-05 设备覆盖层：patch 里出现的设备字段只写本机 localStorage。
-    // 注意 patch 有两种形状（`{fontSize}` 与 `{layout: 完整对象}`），
-    // pickDeviceFields 按路径取值，两种都能正确抽出。
-    saveDeviceOverride(s, pickDeviceFields(patch));
+    // ⚠️ 必须传原始 patch：saveDeviceOverride 内部会 pickDeviceFields 一次。
+    // 2026-12-08 修复：此前在这里先 pick 再传入，扁平 key（如 `layout.widthPct`）
+    // 被二次 pick 当成对象路径取不到而静默丢弃 —— 所有嵌套设备字段（页宽、栏数、
+    // 边距等）的改动从未真正落进 localStorage，重启就回共享档的默认值。
+    // patch 的两种形状（`{fontSize}` 与 `{layout: 完整对象}`）都能正确抽出。
+    saveDeviceOverride(s, patch);
     // 共享基线跟上：非设备字段用新值，设备字段还原成原值（下次写盘照它走）
     this.sharedSlices[s] = restoreSharedFields(this.slices[s], this.sharedSlices[s]);
 
@@ -2425,6 +2546,7 @@ export class ReaderSettingsStore {
       update: (patch) => this.update(patch, scope),
       subscribe: (run, invalidate) => this.subscribe(run, invalidate, scope),
       load: () => this.load(),
+      getWidthDiag: () => this.getWidthDiag(scope),
       // 2026-11-03：scopeView 此前**没有** resetAll，而 ReaderView 的「重置阅读设置」
       // 调的正是 settingsStore.resetAll()，settingsStore 传进来的又是 scopeView 的返回值
       // ⇒ 点该按钮直接 TypeError（resetAll is not a function）。

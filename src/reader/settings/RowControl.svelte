@@ -8,8 +8,6 @@
   import { onMount, onDestroy, tick } from "svelte";
   import { get } from "svelte/store";
   import { t } from "../../i18n/index.ts";
-  // 2026-12-05：设备层标记（字号/版式这类值只存本机，不随思源同步）
-  import { isDeviceField } from "../device-scope.ts";
   import { getByPath, setByPath, type RowDef } from "./settings-schema.ts";
   import {
     showSettingsTip,
@@ -558,11 +556,7 @@
     on:click={onRowClick}
   >
     <div class="rw-label">
-      <span class="rw-label-text">{row.label}{#if isDeviceField(row.path)}<span
-          class="rw-device-chip"
-          data-txt={t("本机")}
-          title={t("只保存在这台设备，不参与同步")}
-          aria-label={t("本机")}></span>{/if}{#if row.info}<button
+      <span class="rw-label-text">{row.label}{#if row.info}<button
           type="button"
           class="rw-info"
           aria-label={t("说明")}

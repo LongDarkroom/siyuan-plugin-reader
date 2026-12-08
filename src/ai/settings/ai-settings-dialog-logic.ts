@@ -11,6 +11,7 @@
 import {
   DEFAULT_AI_SETTINGS,
   normalizeAiSettings,
+  headersOf,
   type AiSettings,
   type AiPlatform,
 } from "../ai-settings.ts";
@@ -42,6 +43,7 @@ export interface DraftValidationError {
 export const AI_SETTINGS_OWNED_KEYS = [
   "baseUrl",
   "apiKey",
+  "headers",
   "model",
   "models",
   "temperature",
@@ -96,6 +98,7 @@ export function switchPlatform(draft: AiSettingsDraft, platformId: string): AiSe
       activePlatformId: target.id,
       baseUrl: String(target.baseUrl || ""),
       apiKey: String(target.apiKey || ""),
+      headers: clone(target.headers || {}),
       models,
       model,
       modelParams: clone(target.modelParams || {}),
@@ -114,6 +117,7 @@ function ownedSnapshot(draft: AiSettingsDraft): Record<string, any> {
   return {
     baseUrl: String(s.baseUrl || "").trim(),
     apiKey: String(s.apiKey || ""),
+    headers: s.headers || {},
     model: String(s.model || "").trim(),
     models: Array.isArray(s.models) ? s.models.map((m) => String(m)) : [],
     modelCatalog: activeCatalog(s),
@@ -229,6 +233,7 @@ export function buildSettingsPatch(draft: AiSettingsDraft): Record<string, any> 
   const s = draft.settings;
   const baseUrl = String(s.baseUrl || "").trim().replace(/\/+$/, "");
   const apiKey = String(s.apiKey || "").trim();
+  const headers = headersOf(s.headers);
   const model = String(s.model || "").trim();
   let models = uniqueModels(s.models);
   if (model && !models.includes(model)) models = [model, ...models];
@@ -240,6 +245,7 @@ export function buildSettingsPatch(draft: AiSettingsDraft): Record<string, any> 
       name: "阅读 AI",
       baseUrl,
       apiKey,
+      ...(Object.keys(headers).length ? { headers } : {}),
       models,
       modelCatalog: models,
       modelParams: clone(s.modelParams || {}),
@@ -249,6 +255,8 @@ export function buildSettingsPatch(draft: AiSettingsDraft): Record<string, any> 
     const target = platforms.find((p) => p.id === activeId) || platforms[0];
     target.baseUrl = baseUrl;
     target.apiKey = apiKey;
+    if (Object.keys(headers).length) target.headers = headers;
+    else delete target.headers;
     target.models = models;
     // 目录至少覆盖已启用项，避免「手动加的模型不在目录里」导致管理表标不出状态
     const catalog = Array.isArray(target.modelCatalog) ? target.modelCatalog.map((m) => String(m)) : [];
@@ -276,6 +284,7 @@ export function buildSettingsPatch(draft: AiSettingsDraft): Record<string, any> 
   return {
     baseUrl,
     apiKey,
+    headers,
     model,
     models,
     temperature: Math.min(2, Math.max(0, Number(s.temperature) || 0)),

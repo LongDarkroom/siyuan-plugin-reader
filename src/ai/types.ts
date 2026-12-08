@@ -40,6 +40,8 @@ export interface AiSettings {
   enabled: boolean; // 是否启用 AI
   baseUrl: string; // 基础地址，不含末尾 chat/completions
   apiKey: string; // 服务商 API Key（Authorization: Bearer）
+  /** 自定义请求头（按平台配置，随凭据一起镜像过来；见 ai-settings.headersOf） */
+  headers?: Record<string, string>;
   model: string; // 模型名（如 gpt-4o-mini / deepseek-chat）
   temperature: number; // 0~2
   maxTokens: number; // 单次最大生成 token（16~32768）

@@ -42,6 +42,12 @@
    * 参数为主文档（窗口）坐标：x/y 点击点，rect 命中的那条矩形（供工具栏上下避让定位）。
    */
   export let onAnnotClick: ((payload: { annId: string; x: number; y: number; rect: { left: number; top: number; right: number; bottom: number } }) => void) | null = null;
+  /**
+   * 2026-12-08 Shift + 悬浮预览：鼠标按住 Shift 移过文本标注时回调（只对批注，不弹纯高亮）。
+   * 坐标与 onAnnotClick 同口径（主文档视口坐标）。移开/松开 Shift 由 onAnnotHoverEnd 通知。
+   */
+  export let onAnnotHover: ((payload: { annId: string; x: number; y: number; rect: { left: number; top: number; right: number; bottom: number } }) => void) | null = null;
+  export let onAnnotHoverEnd: (() => void) | null = null;
 
   type DrawRect = {
     left: number;
@@ -269,17 +275,16 @@
    * 故在此补命中：与右键菜单同一套 textLayer 归一化坐标换算。
    * 只在「纯点击」时触发（选区折叠），拖选新文本仍走原有 create 工具栏，互不干扰。
    */
-  function onIframeClick(doc: Document, e: MouseEvent) {
-    if (!onAnnotClick) return;
-    // 拖选 / 双击选词（都会留下选区）不触发，避免与新建标注打架
-    try {
-      const sel = doc.getSelection?.();
-      if (sel && !sel.isCollapsed) return;
-    } catch { return; }
+  type AnnotHit = { annId: string; x: number; y: number; rect: { left: number; top: number; right: number; bottom: number } };
+
+  /**
+   * 2026-12-08：把「坐标 → 命中的文本标注」抽出来，供点击与 Shift 悬浮预览共用。
+   * 矩形标注（kind:"rect"）走右键菜单，不参与这里的命中。
+   */
+  function findAnnotAt(doc: Document, px: number, py: number): AnnotHit | null {
     let tl: DOMRect | null = null;
     try { tl = (doc.querySelector(".textLayer") as HTMLElement | null)?.getBoundingClientRect() ?? null; } catch { tl = null; }
-    if (!tl || !(tl.width > 0) || !(tl.height > 0)) return;
-    const px = e.clientX, py = e.clientY;
+    if (!tl || !(tl.width > 0) || !(tl.height > 0)) return null;
     const annots = (annStore?.getByBook(bookId) || [])
       .filter((a: any) => a.bookType === "pdf" && !a.deletedAt && a.kind !== "rect" && a.pdfRects?.length)
       .sort((a: any, b: any) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
@@ -288,9 +293,9 @@
         const rl = tl.left + r.x * tl.width, rt = tl.top + r.y * tl.height;
         if (px >= rl && px <= rl + r.w * tl.width && py >= rt && py <= rt + r.h * tl.height) {
           const frame = doc.defaultView?.frameElement as HTMLElement | null;
-          if (!frame) return;
+          if (!frame) return null;
           const fr = frame.getBoundingClientRect();
-          onAnnotClick({
+          return {
             annId: a.id,
             x: fr.left + px,
             y: fr.top + py,
@@ -300,27 +305,91 @@
               right: fr.left + rl + r.w * tl.width,
               bottom: fr.top + rt + r.h * tl.height,
             },
-          });
-          return;
+          };
         }
       }
     }
+    return null;
+  }
+
+  function onIframeClick(doc: Document, e: MouseEvent) {
+    if (!onAnnotClick) return;
+    // 拖选 / 双击选词（都会留下选区）不触发，避免与新建标注打架
+    try {
+      const sel = doc.getSelection?.();
+      if (sel && !sel.isCollapsed) return;
+    } catch { return; }
+    const hit = findAnnotAt(doc, e.clientX, e.clientY);
+    if (hit) onAnnotClick(hit);
+  }
+
+  /* ============================================================
+   * 2026-12-08 Shift + 悬浮预览（PDF 侧）
+   * ------------------------------------------------------------
+   * 高亮块本身 pointer-events:none（避免挡划选），所以只能在 iframe 文档上
+   * 挂 mousemove 做坐标命中 —— 与点击同一套 findAnnotAt。
+   * 节流 80ms：与 EPUB 的 foliate 侧一致，够跟手又不至于每帧扫一遍标注。
+   * ============================================================ */
+  let hoverAnnId: string | null = null;
+  let hoverLastTs = 0;
+  const HOVER_THROTTLE_MS = 80;
+  // shiftKey 跨 iframe 时不一定同步（焦点在父文档 / 刚跨 frame）：
+  // 用父 window 的按压状态兜底，判定时与 event.shiftKey 取或。
+  let pdfShiftHeld = false;
+  const onWinKeyDown = (e: KeyboardEvent) => { if (e.key === "Shift") pdfShiftHeld = true; };
+  const onWinKeyUp = (e: KeyboardEvent) => { if (e.key === "Shift") pdfShiftHeld = false; };
+  const onWinBlur = () => { pdfShiftHeld = false; };
+
+  function endAnnotHover() {
+    if (!hoverAnnId) return;
+    hoverAnnId = null;
+    onAnnotHoverEnd?.();
+  }
+
+  function onIframeHover(doc: Document, e: MouseEvent) {
+    if (!onAnnotHover) return;
+    if (!e.shiftKey && !pdfShiftHeld) { endAnnotHover(); return; }
+    // Shift + 按住左键 = 正在扩选区（不用「存在非折叠选区」判定：
+    // 用户划词查词残留的选区会让预览永远不弹）
+    if (e.buttons === 1) { endAnnotHover(); return; }
+    const now = performance.now();
+    if (now - hoverLastTs < HOVER_THROTTLE_MS) return;
+    hoverLastTs = now;
+    const hit = findAnnotAt(doc, e.clientX, e.clientY);
+    if (!hit) { endAnnotHover(); return; }
+    if (hit.annId === hoverAnnId) return;
+    hoverAnnId = hit.annId;
+    onAnnotHover(hit);
   }
 
   /** 已挂监听的 iframe 文档集合（WeakSet：文档销毁自动随 iframe 回收） */
   const ctxDocSeen = new WeakSet<Document>();
   /** 具名 handler 引用表（2026-11-03 泄漏清理）：组件销毁时成对解绑，
    *  否则 doc 被 foliate 复用时 contextmenu / click 监听会叠加。 */
-  const ctxDocHandlers = new Map<Document, { contextmenu: (e: MouseEvent) => void; click: (e: MouseEvent) => void }>();
+  const ctxDocHandlers = new Map<Document, {
+    contextmenu: (e: MouseEvent) => void;
+    click: (e: MouseEvent) => void;
+    mousemove: (e: MouseEvent) => void;
+    mouseleave: () => void;
+    keyup: (e: KeyboardEvent) => void;
+  }>();
   function ensureIframeContextmenu(doc: Document) {
     if (!doc || ctxDocSeen.has(doc)) return;
     ctxDocSeen.add(doc);
     const onCtx = (e: MouseEvent) => onIframeContextmenu(doc, e);
     const onClick = (e: MouseEvent) => onIframeClick(doc, e);
-    ctxDocHandlers.set(doc, { contextmenu: onCtx, click: onClick });
+    const onMove = (e: MouseEvent) => onIframeHover(doc, e);
+    const onLeave = () => endAnnotHover();
+    // 松开 Shift 但鼠标没动 → 也要收起（mousemove 收不到 keyup）
+    const onKeyUp = (e: KeyboardEvent) => { if (e.key === "Shift") endAnnotHover(); };
+    ctxDocHandlers.set(doc, { contextmenu: onCtx, click: onClick, mousemove: onMove, mouseleave: onLeave, keyup: onKeyUp });
     doc.addEventListener("contextmenu", onCtx);
     // 2026-09-09：点击命中文本标注（编辑态入口，PDF 补齐 EPUB 原生 overlayer 的能力）
     doc.addEventListener("click", onClick);
+    // 2026-12-08：Shift 悬浮预览（同一套坐标命中）
+    doc.addEventListener("mousemove", onMove);
+    doc.documentElement.addEventListener("mouseleave", onLeave);
+    doc.addEventListener("keyup", onKeyUp);
   }
 
   /** 解除所有 iframe 文档上的监听（组件销毁时调用） */
@@ -329,6 +398,9 @@
       try {
         doc.removeEventListener("contextmenu", h.contextmenu);
         doc.removeEventListener("click", h.click);
+        doc.removeEventListener("mousemove", h.mousemove);
+        doc.documentElement.removeEventListener("mouseleave", h.mouseleave);
+        doc.removeEventListener("keyup", h.keyup);
       } catch (__swallowErr) {
         // doc 可能已被 foliate 销毁，解绑失败可忽略
       }
@@ -393,6 +465,10 @@
     window.addEventListener("scroll", scheduleRecompute, true);
     document.addEventListener("mousedown", onDocMouseDown, true);
     document.addEventListener("keydown", onDocKeydown, true);
+    // Shift 按压状态（悬浮预览兜底：iframe 内 mousemove 的 shiftKey 不一定同步）
+    window.addEventListener("keydown", onWinKeyDown, true);
+    window.addEventListener("keyup", onWinKeyUp, true);
+    window.addEventListener("blur", onWinBlur);
     scheduleRecompute();
   });
 
@@ -407,6 +483,9 @@
     window.removeEventListener("scroll", scheduleRecompute, true);
     document.removeEventListener("mousedown", onDocMouseDown, true);
     document.removeEventListener("keydown", onDocKeydown, true);
+    window.removeEventListener("keydown", onWinKeyDown, true);
+    window.removeEventListener("keyup", onWinKeyUp, true);
+    window.removeEventListener("blur", onWinBlur);
   });
 
   // 响应式触发：开书 / 翻开 / 翻页

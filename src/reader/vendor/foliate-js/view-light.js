@@ -9,6 +9,16 @@ const SEARCH_PREFIX = 'foliate-search:'
 
 const NOTE_PREFIX = 'foliate-note:'
 
+// [REword patch 2026-12-08] Shift 悬浮预览：修饰键状态兜底。
+// 正文在 iframe 里，mousemove 的 shiftKey 在「焦点在父文档 / 刚跨 frame」时不一定同步，
+// 所以父 window 与内容文档两侧各维护一份按压状态，判定时与 shiftKey 取或。
+let reShiftHeld = false
+if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', e => { if (e.key === 'Shift') reShiftHeld = true }, true)
+    window.addEventListener('keyup', e => { if (e.key === 'Shift') reShiftHeld = false }, true)
+    window.addEventListener('blur', () => { reShiftHeld = false })
+}
+
 const isZip = async file => {
     const arr = new Uint8Array(await file.slice(0, 4).arrayBuffer())
     return arr[0] === 0x50 && arr[1] === 0x4b && arr[2] === 0x03 && arr[3] === 0x04
@@ -483,20 +493,66 @@ export class View extends HTMLElement {
         }, false)
 
         let lastHitTestTime = 0
-        const THROTTLE_MS = 200
+        // [REword patch 2026-12-08] 200 → 80。原值只为光标切换服务，200ms 够用；
+        // Shift 悬浮预览要跟手，hitTest 只是一次 rect 线性扫描，80ms 无压力。
+        const THROTTLE_MS = 80
         const isAndroid = /Android/i.test(navigator.userAgent)
+        // 悬浮去重：同一段高亮内连续移动不重复派发，否则卡片会反复重定位。
+        let lastHoverValue = null
+        const shiftOn = e => e.shiftKey || reShiftHeld
 
         doc.addEventListener('mousemove', (e) => {
             if (isAndroid) return
+            // Shift 松开 → 立刻收起（放在节流之前，否则要等下一次命中才反应）
+            if (!shiftOn(e) && lastHoverValue) {
+                lastHoverValue = null
+                this.#emit('hover-annotation-end', { index })
+            }
             const now = performance.now()
             if (now - lastHitTestTime < THROTTLE_MS) return
             lastHitTestTime = now
-            const [value] = overlayer.hitTest(e)
+            const [value, range, rect] = overlayer.hitTest(e)
             if (value && !value.startsWith(SEARCH_PREFIX)) {
                 doc.body.style.cursor = 'pointer'
+                // Shift + 按住左键 = 正在扩选区，不是要看批注（用 buttons 判，
+                // 不用「存在非折叠选区」—— 用户划词查词残留的选区会让预览永远不弹）
+                if (shiftOn(e) && e.buttons === 1) {
+                    if (lastHoverValue) {
+                        lastHoverValue = null
+                        this.#emit('hover-annotation-end', { index })
+                    }
+                } else if (shiftOn(e) && value !== lastHoverValue) {
+                    lastHoverValue = value
+                    this.#emit('hover-annotation', { value, index, range, rect })
+                }
             } else {
                 doc.body.style.cursor = ''
+                if (lastHoverValue) {
+                    lastHoverValue = null
+                    this.#emit('hover-annotation-end', { index })
+                }
             }
+        })
+
+        // 指针离开 iframe（移到父文档 / 批注卡上）→ 收起。
+        // 父文档侧还会延迟 120ms，卡片 mouseenter 能取消 —— 避免「想点卡片却先消失」。
+        doc.documentElement.addEventListener('mouseleave', () => {
+            if (!lastHoverValue) return
+            lastHoverValue = null
+            this.#emit('hover-annotation-end', { index })
+        })
+
+        // 松开 Shift 但鼠标没动 → 也要收起（mousemove 收不到 keyup）。
+        // 焦点在正文 iframe 时 keyup 只在这里触发，所以必须挂在内容文档上。
+        doc.addEventListener('keyup', (e) => {
+            if (e.key !== 'Shift') return
+            reShiftHeld = false
+            if (!lastHoverValue) return
+            lastHoverValue = null
+            this.#emit('hover-annotation-end', { index })
+        })
+        doc.addEventListener('keydown', (e) => {
+            if (e.key === 'Shift') reShiftHeld = true
         })
 
         const list = this.#searchResults.get(index)

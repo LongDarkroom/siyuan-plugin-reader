@@ -3520,5 +3520,19 @@
   "可能只装了中文嗓音，或列表还没加载完。可以重新读取，或改用在线合成。": "It may only have a Chinese voice installed, or the list has not finished loading. Try reading again, or switch to an online engine.",
   "重新读取": "Read again",
   "发音人与引擎只保存在这台设备，不参与同步；语速与高亮仍在所有设备之间同步。": "Voice and engine are kept on this device only and are not synced. Speed and highlight still sync across devices.",
-  "语速、高亮、粒度在所有设备之间同步；发音人由系统提供，各设备各不相同。": "Speed, highlight and granularity sync across devices. Voices come from each system, so they differ per device."
+  "语速、高亮、粒度在所有设备之间同步；发音人由系统提供，各设备各不相同。": "Speed, highlight and granularity sync across devices. Voices come from each system, so they differ per device.",
+  "自定义请求头": "Custom request headers",
+  "每行一条「名称: 值」，# 开头是注释。部分网关或订阅必须带指定请求头才放行（如 OpenCode Go 的 x-opencode-session）。": "One 「name: value」 per line; lines starting with # are comments. Some gateways and subscriptions require specific headers (e.g. x-opencode-session for OpenCode Go).",
+  "这些行没认出来：{lines}": "These lines were not recognised: {lines}",
+  "{names} 由浏览器接管，直连模式不会生效；走内核代理时才会带上。": "{names} are controlled by the browser and ignored in direct mode; they only apply through the kernel proxy.",
+  "共享": "Synced",
+  "来源 {src} · 生效 {cur} · 本机 {dev} · 共享 {shared} · 默认 {def}": "Source {src} · active {cur} · local {dev} · synced {shared} · default {def}",
+  "悬浮预览批注": "Preview note on hover",
+  "按住 Shift 悬停": "Hold Shift and hover",
+  "写批注": "Add note",
+  "导出批注": "Export note",
+  "删除这条批注？": "Delete this note?",
+  "原文高亮会一并移除。": "The highlight is removed as well.",
+  "删除这条批注": "Delete this note",
+  "删除失败，请重试": "Delete failed, please retry"
 }

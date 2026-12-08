@@ -510,14 +510,17 @@ export async function fetchModelList(
   apiKey: string,
   transport: AiTransport = forwardProxyFetch,
   timeout = 20000,
+  customHeaders?: Record<string, string>,
 ): Promise<string[]> {
   const url = buildModelsUrl(baseUrl);
   if (!url) throw new Error(T("接口地址为空"));
 
   // 本地模型（Ollama / LM Studio）没有 key，空 key 时不带 Authorization 头；
   // 带 `Bearer ` 空串会被部分服务端判成凭据错误。
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
+  const headers: Record<string, string> = buildAiHeaders(
+    { apiKey, headers: customHeaders },
+    { Accept: "application/json" },
+  );
 
   const res = await transport({ url, method: "GET", headers, body: "", timeout });
   if (res.status < 200 || res.status >= 300) {
@@ -545,6 +548,35 @@ export async function fetchModelList(
 }
 
 /**
+ * 拼一次请求的头。`base` 是我们给的默认头，`settings.headers` 是用户自定义头。
+ *
+ * 覆盖规则（刻意让用户赢）：用户在设置里写了同名头（大小写不敏感）就不再自动补默认值，
+ * 且同名默认项会被删掉——一份请求里不能同时出现两个 `authorization`。
+ * 有些网关只认 `x-api-key`、有些要求完全不带 `Authorization`，这类场景必须能盖住默认。
+ */
+export function buildAiHeaders(
+  settings: { apiKey?: string; headers?: Record<string, string> },
+  base: Record<string, string> = { "Content-Type": "application/json" },
+): Record<string, string> {
+  const out: Record<string, string> = { ...base };
+  const custom = settings.headers || {};
+  const names = Object.keys(custom);
+  // 本地模型（Ollama / LM Studio）没有 key，空 key 时不带 Authorization 头；
+  // 带 `Bearer ` 空串会被部分服务端判成凭据错误。
+  if (settings.apiKey && !names.some((k) => k.toLowerCase() === "authorization")) {
+    out["Authorization"] = `Bearer ${settings.apiKey}`;
+  }
+  for (const [k, v] of Object.entries(custom)) {
+    if (typeof v !== "string" || !v) continue;
+    for (const existing of Object.keys(out)) {
+      if (existing.toLowerCase() === k.toLowerCase()) delete out[existing];
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+/**
  * 执行一次 AI 生成。transport 缺省走 forwardProxyFetch。
  * 任何非 2xx 或网络异常都会抛出，由调用方决定降级。
  */
@@ -560,8 +592,7 @@ export async function requestAIGenerate(
     ...buildRequestBody(opts.messages, settings, opts.jsonMode ?? settings.jsonMode, opts.tools, opts.toolChoice),
     ...(opts.extraBody || {}),
   };
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (settings.apiKey) headers["Authorization"] = `Bearer ${settings.apiKey}`;
+  const headers: Record<string, string> = buildAiHeaders(settings);
 
   const res = await transport({
     url,
@@ -639,8 +670,7 @@ export async function requestAIStream(opts: AiStreamOptions): Promise<AiStreamRe
   body.stream = true; // 覆盖 buildRequestBody 中的 stream:false
   // OpenAI/DeepSeek/硅基流动等需要显式声明才会在 SSE 末帧返回 usage
   body.stream_options = { include_usage: true };
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (settings.apiKey) headers["Authorization"] = `Bearer ${settings.apiKey}`;
+  const headers: Record<string, string> = buildAiHeaders(settings);
 
   // 代理缓冲模式：跳过直连，直接走内核代理缓冲请求（非流式，但用打字机模拟渐进输出）
   if (mode === "proxy") {
