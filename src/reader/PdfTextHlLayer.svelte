@@ -44,7 +44,8 @@
   export let onAnnotClick: ((payload: { annId: string; x: number; y: number; rect: { left: number; top: number; right: number; bottom: number } }) => void) | null = null;
   /**
    * 2026-12-08 Shift + 悬浮预览：鼠标按住 Shift 移过文本标注时回调（只对批注，不弹纯高亮）。
-   * 坐标与 onAnnotClick 同口径（主文档视口坐标）。移开/松开 Shift 由 onAnnotHoverEnd 通知。
+   * 坐标与 onAnnotClick 同口径（主文档视口坐标）。
+   * 收起只由指针位置触发（移开标注 / 离开 iframe）；松开 Shift 不再收起。
    */
   export let onAnnotHover: ((payload: { annId: string; x: number; y: number; rect: { left: number; top: number; right: number; bottom: number } }) => void) | null = null;
   export let onAnnotHoverEnd: (() => void) | null = null;
@@ -348,16 +349,20 @@
 
   function onIframeHover(doc: Document, e: MouseEvent) {
     if (!onAnnotHover) return;
-    if (!e.shiftKey && !pdfShiftHeld) { endAnnotHover(); return; }
     // Shift + 按住左键 = 正在扩选区（不用「存在非折叠选区」判定：
     // 用户划词查词残留的选区会让预览永远不弹）
     if (e.buttons === 1) { endAnnotHover(); return; }
     const now = performance.now();
     if (now - hoverLastTs < HOVER_THROTTLE_MS) return;
     hoverLastTs = now;
+    const shift = e.shiftKey || pdfShiftHeld;
     const hit = findAnnotAt(doc, e.clientX, e.clientY);
     if (!hit) { endAnnotHover(); return; }
+    // 指针还停在「已打开的那条」上 → 无论 Shift 在不在都保留。
+    // 2026-12-08 手感改造：Shift 只是开关，松手不再收窗口（旧实现第一句就 end，
+    // 抬手想去点卡片时窗口先消失）。去留只由指针位置决定。
     if (hit.annId === hoverAnnId) return;
+    if (!shift) { endAnnotHover(); return; }
     hoverAnnId = hit.annId;
     onAnnotHover(hit);
   }
@@ -380,8 +385,10 @@
     const onClick = (e: MouseEvent) => onIframeClick(doc, e);
     const onMove = (e: MouseEvent) => onIframeHover(doc, e);
     const onLeave = () => endAnnotHover();
-    // 松开 Shift 但鼠标没动 → 也要收起（mousemove 收不到 keyup）
-    const onKeyUp = (e: KeyboardEvent) => { if (e.key === "Shift") endAnnotHover(); };
+    // 松开 Shift **不收起**（2026-12-08 手感改造，与 foliate 侧一致）：
+    // Shift 只是打开开关，松手后由指针位置决定去留。这里只维护按键状态，
+    // 供跨 iframe 时 event.shiftKey 不同步的场合兜底。
+    const onKeyUp = (e: KeyboardEvent) => { if (e.key === "Shift") pdfShiftHeld = false; };
     ctxDocHandlers.set(doc, { contextmenu: onCtx, click: onClick, mousemove: onMove, mouseleave: onLeave, keyup: onKeyUp });
     doc.addEventListener("contextmenu", onCtx);
     // 2026-09-09：点击命中文本标注（编辑态入口，PDF 补齐 EPUB 原生 overlayer 的能力）

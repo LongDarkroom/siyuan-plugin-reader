@@ -225,6 +225,11 @@ export interface AnnEditorOptions {
    * 用于批注面板/浮层把 note 以原生 Protyle 形式 1:1 还原展示。
    */
   readonly?: boolean;
+  /**
+   * 打开时是否自动聚焦（默认 true）。
+   * 速览卡传 false：光标在只读正文里一闪一闪，用户会以为「没点就进了编辑」。
+   */
+  autoFocus?: boolean;
   /** 挂载结果回调：true = 原生 Protyle 就绪；false = 回退（调用方决定是否显示静态兜底） */
   onReady?: (ok: boolean) => void;
 }
@@ -242,6 +247,10 @@ export class AnnEditor {
   /** 回退 contenteditable 时挂载的轻量浮动样式栏（防御性兜底，保证「选中即显示」不落空） */
   private fallbackToolbarEl: HTMLElement | null = null;
   private fallbackSelHandler: ((e: Event) => void) | null = null;
+  /** 轻只读：被我们改成 contenteditable=false 的元素 + 它们原来的属性值（恢复时按原样写回） */
+  private roSnap: Array<{ el: HTMLElement; prev: string | null }> = [];
+  /** 目标可编辑状态（Protyle 可能还没挂好，mount 成功后再补应用） */
+  private editable = true;
 
   constructor(el: HTMLElement, opts: AnnEditorOptions) {
     this.el = el;
@@ -325,6 +334,12 @@ export class AnnEditor {
             wysiwyg.style.setProperty("padding", "0", "important");
             wysiwyg.style.setProperty("margin", "0", "important");
             wysiwyg.style.setProperty("gap", "0", "important");
+            // 2026-12-08：字号/行高同样钉死为「跟外壳」。
+            // Protyle 会给 wysiwyg 写内联 font-size（--b3-font-size-editor，默认 16px），
+            // 批注卡是 13px 的行内文语境，被拉回 16px 后每段又高出一截
+            // （配合块自带的 4px padding / 2px margin ⇒ 段距接近一行，排版散架）。
+            wysiwyg.style.setProperty("font-size", "inherit", "important");
+            wysiwyg.style.setProperty("line-height", "inherit", "important");
           } catch (__swallowErr) {
             logSwallow(__swallowErr, "ann-editor.ts · wysiwyg 内联留白清零", "debug");
           }
@@ -348,6 +363,9 @@ export class AnnEditor {
             // 解析为 NodeTable / NodeHeading / NodeList / NodeBlockquote 等块级结构，
             // WYSIWYG 完整保留表格/标题/列表/加粗/代码块等富文本样式。
             if (this.opts.initial) this.write(this.opts.initial);
+
+            // 目标状态是只读（速览卡）：write() 已经把内容写进去了，这里再压一次
+            if (!this.editable) this.applyEditable();
 
             // 兜底：极少数情况下 Protyle 不会自动建块 → 等它初始化完成（两帧）仍为空才补一块，
             // 保证后续输入有落点。正常路径 Protyle 已建好空段落，这里不会执行。
@@ -428,7 +446,7 @@ export class AnnEditor {
             // 抢焦点（ReaderView.scheduleReaderRelayout → foliate goTo 的 navigation
             // 分支 node.focus()）→ 键盘回弹。
             // 与微信读书 / Readest 一致：用户点输入区再弹键盘；桌面保持打开即输入。
-            if (!isTouchDevice()) p.focus();
+            if (!isTouchDevice() && this.opts.autoFocus !== false) p.focus();
 
             // ────────── 布局诊断（2026-11-12，默认关闭）──────────
             // 排查「批注框首行空白」时把 ANN_DEBUG_LAYOUT 置 true 即可全套启用。
@@ -568,10 +586,13 @@ export class AnnEditor {
       md = ensureBlockSeparators(md || "");
       wysiwyg.innerHTML = lute.Md2BlockDOM(md);
       // 同 mount：触屏不做程序自动聚焦（异步栈 focus 弹不出 / 保不住虚拟键盘）
-      if (!this.opts.readonly && !isTouchDevice()) this.focus();
+      if (!this.opts.readonly && this.opts.autoFocus !== false && !isTouchDevice()) this.focus();
     } catch (e) {
       getLogger().warn("[REword-Ann] 初始 note 写入失败", { error: e });
     }
+    // innerHTML 重建后旧快照全部失效，且新子树默认又是可编辑的 ⇒ 重新压一次只读
+    this.roSnap = [];
+    if (!this.editable) this.applyEditable();
   }
 
   /** 只读化：优先用官方 Protyle.disable()（= disabledProtyle），否则手动降级 */
@@ -587,6 +608,87 @@ export class AnnEditor {
         .querySelectorAll('[contenteditable="true"]')
         .forEach((n) => n.setAttribute("contenteditable", "false"));
     } catch (__swallowErr) { logSwallow(__swallowErr, "ann-editor.ts · applyReadonly", "debug"); }
+  }
+
+  /**
+   * 轻只读开关（2026-12-08）：只改 DOM 的 contenteditable，不 destroy、不碰 toolbar。
+   *
+   * 与构造参数 `readonly` 的区别：`readonly` 是「这张卡永不编辑」（侧栏预览用），
+   * 定了就不恢复；这里是「速览时不可输入、点一下进编辑」，必须能来回切，
+   * 而且**不能重建 Protyle** —— 重建会换掉正文元素，「切换零位移」就不成立了。
+   *
+   * ⚠️ 不调 Protyle.disable()：它会把 toolbar / observer 一起关掉，恢复不全。
+   */
+  setEditable(on: boolean): void {
+    this.editable = on;
+    this.applyEditable();
+  }
+
+  private applyEditable(): void {
+    const p: any = this.protyle;
+    const wys = p?.protyle?.wysiwyg?.element as HTMLElement | null | undefined;
+    if (!p || !wys) return; // 还没挂好：mount 成功后会用 this.editable 补一次
+    try {
+      if (!this.editable) {
+        if (this.roSnap.length) return; // 幂等
+        const all: HTMLElement[] = [wys, ...Array.from(wys.querySelectorAll<HTMLElement>("[contenteditable]"))];
+        for (const el of all) {
+          const prev = el.getAttribute("contenteditable");
+          if (prev === "false") continue;
+          this.roSnap.push({ el, prev });
+          el.setAttribute("contenteditable", "false");
+        }
+        // 光标立刻消失：焦点还在卡里就先 blur
+        const active = document.activeElement as HTMLElement | null;
+        if (active && this.el.contains(active)) active.blur();
+      } else {
+        for (const { el, prev } of this.roSnap) {
+          if (prev === null) el.removeAttribute("contenteditable");
+          else el.setAttribute("contenteditable", prev);
+        }
+        this.roSnap = [];
+      }
+    } catch (e) {
+      getLogger().warn("[REword-Ann] 只读切换失败", { error: e });
+    }
+  }
+
+  /**
+   * 把光标落到视口坐标 (x, y) 对应的文字处，再聚焦。
+   * 速览态是轻只读（没有光标），「点正文进编辑」必须补这一次落点，
+   * 否则用户点进来会跳到默认位置、打不了字。
+   */
+  focusAt(x: number, y: number): void {
+    this.focus();
+    // 下一帧再落选区：Protyle.focus() 内部可能异步把 range 重置到上次位置，
+    // 同步设置会被它盖掉 —— 这是「点了这个词、光标却跳到末尾」的成因。
+    const apply = () => this.applyCaretAt(x, y);
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(apply);
+    else apply();
+  }
+
+  private applyCaretAt(x: number, y: number): void {
+    try {
+      const doc: any = this.el.ownerDocument;
+      const range: Range | null =
+        doc.caretRangeFromPoint?.(x, y) ??
+        (doc.caretPositionFromPoint?.(x, y)
+          ? (() => {
+              const pos = doc.caretPositionFromPoint(x, y);
+              const r = doc.createRange();
+              r.setStart(pos.offsetNode, pos.offset);
+              r.collapse(true);
+              return r;
+            })()
+          : null);
+      if (!range || !this.el.contains(range.startContainer)) return; // 落在按钮/留白上 ⇒ 用默认位置
+      const sel = this.el.ownerDocument.getSelection?.();
+      if (!sel) return;
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch (__swallowErr) {
+      logSwallow(__swallowErr, "ann-editor.ts · focusAt", "debug");
+    }
   }
 
   /** 聚焦编辑器（Protyle 或回退 contenteditable） */

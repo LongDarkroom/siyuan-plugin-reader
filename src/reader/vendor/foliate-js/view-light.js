@@ -503,11 +503,6 @@ export class View extends HTMLElement {
 
         doc.addEventListener('mousemove', (e) => {
             if (isAndroid) return
-            // Shift 松开 → 立刻收起（放在节流之前，否则要等下一次命中才反应）
-            if (!shiftOn(e) && lastHoverValue) {
-                lastHoverValue = null
-                this.#emit('hover-annotation-end', { index })
-            }
             const now = performance.now()
             if (now - lastHitTestTime < THROTTLE_MS) return
             lastHitTestTime = now
@@ -524,6 +519,11 @@ export class View extends HTMLElement {
                 } else if (shiftOn(e) && value !== lastHoverValue) {
                     lastHoverValue = value
                     this.#emit('hover-annotation', { value, index, range, rect })
+                } else if (!shiftOn(e) && lastHoverValue && value !== lastHoverValue) {
+                    // 松手后（Shift 已不按）指针溜到**另一条**高亮上：
+                    // 这张卡已经不指向指针所在处了，收掉比挂在原地更不容易误读。
+                    lastHoverValue = null
+                    this.#emit('hover-annotation-end', { index })
                 }
             } else {
                 doc.body.style.cursor = ''
@@ -535,21 +535,20 @@ export class View extends HTMLElement {
         })
 
         // 指针离开 iframe（移到父文档 / 批注卡上）→ 收起。
-        // 父文档侧还会延迟 120ms，卡片 mouseenter 能取消 —— 避免「想点卡片却先消失」。
+        // 父文档侧再延迟 240ms，卡片 mouseenter 能取消 —— 避免「想点卡片却先消失」。
         doc.documentElement.addEventListener('mouseleave', () => {
             if (!lastHoverValue) return
             lastHoverValue = null
             this.#emit('hover-annotation-end', { index })
         })
 
-        // 松开 Shift 但鼠标没动 → 也要收起（mousemove 收不到 keyup）。
-        // 焦点在正文 iframe 时 keyup 只在这里触发，所以必须挂在内容文档上。
+        // 松开 Shift **不收起**（2026-12-08 手感改造）：
+        // Shift 只是「打开预览」的开关，弹出之后由指针位置决定去留 ——
+        // 用户松手想点卡片、或者只是换气，窗口都不该消失。
+        // 这里仍要维护 reShiftHeld，因为跨 iframe 时 event.shiftKey 未必同步。
         doc.addEventListener('keyup', (e) => {
             if (e.key !== 'Shift') return
             reShiftHeld = false
-            if (!lastHoverValue) return
-            lastHoverValue = null
-            this.#emit('hover-annotation-end', { index })
         })
         doc.addEventListener('keydown', (e) => {
             if (e.key === 'Shift') reShiftHeld = true
