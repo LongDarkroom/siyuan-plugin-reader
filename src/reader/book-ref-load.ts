@@ -9,7 +9,7 @@
  */
 import { getFileBlob } from "../siyuan/api";
 import * as fs from "../core/shims/fs.ts";
-import { bookRefUrl, type BookRefKind } from "./book-ref.ts";
+import { bookRefUrl, isBookRefKind, type BookRefKind } from "./book-ref.ts";
 
 /** 按扩展名给 MIME（foliate / pdf.js 靠它决定解析器，别一律 octet-stream） */
 const MIME: Record<string, string> = {
@@ -45,6 +45,9 @@ function readLocalBlob(uri: string): Blob | null {
 }
 
 export async function loadRefBlob(uri: string, kind: BookRefKind): Promise<Blob | null> {
+  // 不认识的 kind（未来版本写进来的书源，老版本保留但不猜怎么读）→ null，
+  // 上层据此标「文件丢失」并给重新导入入口。绝不在这里瞎猜成 http/path。
+  if (!isBookRefKind(kind)) return null;
   if (kind === "local") return readLocalBlob(uri);
   const url = bookRefUrl({ kind, uri });
   if (!url) {

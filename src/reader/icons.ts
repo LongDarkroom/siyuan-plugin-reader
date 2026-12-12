@@ -46,6 +46,9 @@ export const ICONS = {
     '<path d="M4 8h5M13 8h7M4 16h8M16 16h4"/>' +
     '<circle cx="11" cy="8" r="2"/><circle cx="14" cy="16" r="2"/>',
   search: '<circle cx="11" cy="11" r="6.2"/><path d="M15.6 15.6L20 20"/>',
+  locate:
+    '<circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/>' +
+    '<path d="M12 3v3M12 18v3M3 12h3M18 12h3"/>',
   /* 2026-12-01 顶栏「配色」快速切换：调色板 + 三个颜料点（线性风格，与邻居同参数） */
   palette:
     '<path d="M12 4.2c-4.4 0-8 3.1-8 7 0 2.4 1.5 3.6 3.1 3.6.9 0 1.5-.5 1.5-1.3 0-.9-.7-1.2-.7-2.1 0-1 .9-1.7 2.3-1.7h.9' +

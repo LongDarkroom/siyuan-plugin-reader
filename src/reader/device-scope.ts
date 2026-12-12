@@ -20,17 +20,46 @@
  * 读写都收在 `ReaderSettingsStore` 里（唯一入口）：
  *   load  → 先读共享文件，整份克隆进 `sharedSlices`；若本机还没记录就用它**播种**
  *           （老用户升级不丢设置），再叠覆盖层当运行时值
- *   update→ patch 里的设备字段只写本机 localStorage；共享字段写进 `sharedSlices`
+ *   update→ patch 里的设备字段只写**本机**（cookie 持久层 + localStorage 镜像）；
+ *           共享字段写进 `sharedSlices`
  *   保存  → 用 `sharedSlices` 还原设备字段，所以**本机改动永远不会顺着同步跑出去**
  *
  * ## 为什么用 localStorage 而不是「按窗口宽度判断」
  * 宽度不是设备。桌面拖窄窗口、平板横竖屏、折叠屏展开，都会让同一个浏览器跨越
  * 600px 这条线 —— 按宽度切会让整套版式在拖动窗口时突然换掉。
  * localStorage 按浏览器 profile 隔离，天然就是「这台设备」的边界。
+ *
+ * ## 🔴 2026-12-12 事故：桌面端 localStorage 是**一次性的**
+ *
+ * 用户反馈「每次退出思源重进，页面宽度又回到 80%」。查 `Local Storage/leveldb`：
+ *   设备键同时散落在十几个 origin 下 —— `https://127.0.0.1:53148`、
+ *   `…:53304`、`…:56927`、`…:63156` …… 全是**随机端口**。
+ * 思源桌面端每次启动用一个随机本地端口伺服前端资源，而 localStorage 是
+ * **按 origin（含端口）隔离**的 ⇒ 每次启动都是一个全新的空桶 ⇒
+ * `isDeviceScoped()` 恒为 false ⇒ 每次都用共享文件重新**播种** ⇒
+ * 共享文件里的 widthPct（永远停在设备层之外，按设计是 80）把用户刚调的 90 盖掉。
+ * 表现就是「只有设备层字段会丢，共享字段（边距/字体/主题）都好好的」。
+ *
+ * 修法：持久层换成 **cookie**。cookie 只按 **host** 隔离、**不认端口**，
+ * 所以 `127.0.0.1:53148` 与 `127.0.0.1:6806` 共用同一份；它同样按浏览器 profile
+ * 隔离（天然「这台设备」），而且**不参与思源同步**（不会把桌面几何带到手机）。
+ * localStorage 降级为同一进程内的**镜像/兜底**（cookie 被隐私策略挡住时仍能工作，
+ * 也保住 Node 测试里的纯内存 polyfill 路径）。
+ * 实测：A 端口写入 → 换 B 端口（同一 user-data-dir）→ 读得到，跨进程亦然。
  */
 
-/** 本机覆盖层的 localStorage 键。形状：`{ book: {...}, pdf: {...} }` */
+/** 本机覆盖层的**镜像**键（localStorage，同一次进程内有效）。
+ *  形状：`{ book: {...}, pdf: {...} }` */
 export const SETTINGS_DEVICE_KEY = "reader-settings-device-v1";
+
+/** 持久层 cookie 名（host 级，跨端口；分段名见 chunkName） */
+const DEVICE_COOKIE = "re-reader-device-v1";
+/** 分段数记录在这个 cookie 里，值为数字字符串 */
+const DEVICE_COOKIE_N = "re-reader-device-v1-n";
+/** 单段原始字符数：编码后会膨胀 ~1.6 倍，仍远低于单 cookie 4KB 上限 */
+const COOKIE_CHUNK_CHARS = 1500;
+/** 两年；设备层是「这台机器的观感」，不该过期 */
+const COOKIE_MAX_AGE = 60 * 60 * 24 * 730;
 
 /**
  * 设备专有字段（点号路径，与 schema 的 `path` 同语法）。
@@ -145,30 +174,184 @@ function setPath(obj: any, path: string, value: unknown): void {
 
 /* ============================================================
  * 覆盖层读写
+ * ------------------------------------------------------------
+ * 双份：cookie 是**持久层**（跨端口/跨进程都读得到，见文件头的 2026-12-12 事故），
+ * localStorage 是**镜像**（cookie 被挡时兜底；Node 测试里只有它）。
+ * 写：镜像立即写（同进程可读）+ cookie 防抖 250ms（滑块连拖不刷爆磁盘）；
+ * 读：pending → cookie → 镜像（镜像有而 cookie 没有时顺手补写，完成老数据迁移）。
  * ============================================================ */
 
-function readAll(): Record<string, DeviceOverride> {
-  const st = settingsStorage();
-  if (!st) return {};
+function cookieGet(name: string): string | null {
   try {
-    const raw = st.getItem(SETTINGS_DEVICE_KEY);
-    if (!raw) return {};
-    const obj = JSON.parse(raw);
-    if (!obj || typeof obj !== "object") return {};
-    return obj as Record<string, DeviceOverride>;
+    if (typeof document === "undefined" || !document.cookie) return null;
+    for (const part of document.cookie.split(";")) {
+      const eq = part.indexOf("=");
+      if (eq < 0) continue;
+      if (part.slice(0, eq).trim() === name) return decodeURIComponent(part.slice(eq + 1));
+    }
   } catch {
-    return {};
+    /* 隐私模式 / 跨域限制：当作没有 */
+  }
+  return null;
+}
+
+function cookieSet(name: string, val: string): void {
+  try {
+    if (typeof document === "undefined") return;
+    document.cookie = `${name}=${encodeURIComponent(val)}; Max-Age=${COOKIE_MAX_AGE}; Path=/; SameSite=Lax`;
+  } catch {
+    /* 忽略：落到 localStorage 镜像 */
   }
 }
 
-function writeAll(all: Record<string, DeviceOverride>): void {
+function cookieDel(name: string): void {
+  try {
+    if (typeof document === "undefined") return;
+    document.cookie = `${name}=; Max-Age=0; Path=/; SameSite=Lax`;
+  } catch {
+    /* 忽略 */
+  }
+}
+
+/** 分段名：单个 cookie 只有 4KB，覆盖层随字段增长要有余量 */
+function cookieChunkName(i: number): string {
+  return `${DEVICE_COOKIE}-${i}`;
+}
+
+/** 从 cookie 读整份覆盖层；没有记录返回 null */
+function readCookieAll(): Record<string, DeviceOverride> | null {
+  const nRaw = cookieGet(DEVICE_COOKIE_N);
+  const n = Number(nRaw);
+  if (!nRaw || !Number.isFinite(n) || n <= 0) return null;
+  let s = "";
+  for (let i = 0; i < n; i++) {
+    const part = cookieGet(cookieChunkName(i));
+    if (part == null) return null; // 残缺 ⇒ 当作没有，别用半份去播种
+    s += part;
+  }
+  try {
+    const obj = JSON.parse(s);
+    return obj && typeof obj === "object" ? (obj as Record<string, DeviceOverride>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 把整份覆盖层写进 cookie（按 1500 字符分段） */
+function writeCookieBody(raw: string): void {
+  const chunks: string[] = [];
+  for (let i = 0; i < raw.length; i += COOKIE_CHUNK_CHARS) {
+    chunks.push(raw.slice(i, i + COOKIE_CHUNK_CHARS));
+  }
+  const prevN = Number(cookieGet(DEVICE_COOKIE_N)) || 0;
+  chunks.forEach((c, i) => cookieSet(cookieChunkName(i), c));
+  // 段数变少时清掉尾巴，否则旧片段会被拼进来
+  for (let i = chunks.length; i < prevN; i++) cookieDel(cookieChunkName(i));
+  cookieSet(DEVICE_COOKIE_N, String(chunks.length));
+}
+
+function readLocalAll(): Record<string, DeviceOverride> | null {
+  const st = settingsStorage();
+  if (!st) return null;
+  try {
+    const raw = st.getItem(SETTINGS_DEVICE_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === "object" ? (obj as Record<string, DeviceOverride>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalAll(all: Record<string, DeviceOverride>): void {
   const st = settingsStorage();
   if (!st) return;
   try {
     st.setItem(SETTINGS_DEVICE_KEY, JSON.stringify(all));
   } catch {
-    /* 配额满 / 隐私模式：退化成「跟随共享」，不阻断阅读 */
+    /* 配额满 / 隐私模式：不影响 cookie 那条主路 */
   }
+}
+
+/* 一次性进程状态：待落盘的 cookie 正文 + 防抖句柄。
+ * 为什么要防抖：设置面板的滑块每拖一格就 update 一次，每次都整份写 cookie
+ * 等于每帧一次 leveldb 提交。250ms 合并，配合 pagehide 的同步兜底，
+ * 用户感知不到差别，磁盘写入量降一个数量级。
+ * 读的时候必须认 pending：否则「刚写完、还没落盘」的那一小段会读到旧值。 */
+let pendingCookieBody: string | null = null;
+let cookieFlushTimer: any = null;
+
+function cookieEnabled(): boolean {
+  return typeof document !== "undefined";
+}
+
+/**
+ * 立即把待落盘的覆盖层写进 cookie。
+ * 正常路径由 250ms 防抖 + pagehide 触发；导出是为了测试能确定性地落盘。
+ */
+export function flushDeviceLayer(): void {
+  if (cookieFlushTimer) {
+    clearTimeout(cookieFlushTimer);
+    cookieFlushTimer = null;
+  }
+  if (pendingCookieBody == null) return;
+  const body = pendingCookieBody;
+  pendingCookieBody = null;
+  writeCookieBody(body);
+}
+
+/** 关闭/隐藏页面时的同步兜底（cookie 写入是同步的，来得及） */
+function armFlushHooks(): void {
+  if (typeof window === "undefined" || (window as any).__reDeviceFlushArmed) return;
+  (window as any).__reDeviceFlushArmed = true;
+  try {
+    window.addEventListener("pagehide", flushDeviceLayer);
+    window.addEventListener("beforeunload", flushDeviceLayer);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushDeviceLayer();
+    });
+  } catch {
+    /* 忽略 */
+  }
+}
+
+function readAll(): Record<string, DeviceOverride> {
+  // pending 优先：writeAll 之后立刻读的路径（saveDeviceOverride 里就有）必须看到新值
+  if (pendingCookieBody != null) {
+    try {
+      const obj = JSON.parse(pendingCookieBody);
+      if (obj && typeof obj === "object") return obj as Record<string, DeviceOverride>;
+    } catch {
+      /* 落到下面走真存储 */
+    }
+  }
+  if (cookieEnabled()) {
+    const fromCookie = readCookieAll();
+    if (fromCookie) return fromCookie;
+  }
+  const local = readLocalAll();
+  if (local) {
+    // 老数据迁移：localStorage 里有、cookie 里没有 ⇒ 立刻补写持久层。
+    // （2026-12-12 之前的版本只写 localStorage；稳定 origin 的环境里这份是真数据，
+    //   不能因为换了存储介质就把用户设置重新播种成共享基线。）
+    if (cookieEnabled()) writeCookieBody(JSON.stringify(local));
+    return local;
+  }
+  return {};
+}
+
+function writeAll(all: Record<string, DeviceOverride>): void {
+  const raw = JSON.stringify(all);
+  // 镜像先写：同一次进程内立刻可读，且 cookie 被挡时仍有兜底
+  writeLocalAll(all);
+  if (!cookieEnabled()) return; // Node 测试环境：没有 cookie 可言
+  pendingCookieBody = raw;
+  if (cookieFlushTimer) return;
+  cookieFlushTimer = setTimeout(() => {
+    cookieFlushTimer = null;
+    flushDeviceLayer();
+  }, 250);
+  armFlushHooks();
 }
 
 /** 读某分片的覆盖层；没有记录返回 null（= 尚未播种） */
@@ -217,6 +400,15 @@ export function clearDeviceOverride(scope?: string): void {
     } catch {
       /* 忽略 */
     }
+    // 持久层一并清掉（否则「恢复出厂」会被 cookie 里的旧覆盖层再盖回去）
+    pendingCookieBody = null;
+    if (cookieFlushTimer) {
+      clearTimeout(cookieFlushTimer);
+      cookieFlushTimer = null;
+    }
+    const n = Number(cookieGet(DEVICE_COOKIE_N)) || 0;
+    for (let i = 0; i < n; i++) cookieDel(cookieChunkName(i));
+    cookieDel(DEVICE_COOKIE_N);
     return;
   }
   const all = readAll();

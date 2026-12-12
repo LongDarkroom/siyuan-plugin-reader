@@ -76,6 +76,11 @@
   export let onMarks: () => void = () => {};
   export let onAi: () => void = () => {};
   export let onSearch: () => void = () => {};
+  export let onGoTo: () => void = () => {};
+  export let onHistoryBack: () => void = () => {};
+  export let onHistoryForward: () => void = () => {};
+  export let canGoBack = false;
+  export let canGoForward = false;
   export let onSettings: () => void = () => {};
   export let onImmersive: () => void = () => {};
   export let onSelectView: (v: BilingualView) => void = () => {};
@@ -774,6 +779,16 @@
 
 {#if menuOpen === "more"}
   <div class="re-rail-menu" class:dark={isDark} style="{railStyle}{menuStyle}" role="menu" aria-label={t("更多")}>
+    <button class="menu-item" role="menuitem" on:click={() => { closeMenus(); onGoTo(); }}>
+      <span>{t("去往位置")}</span>
+    </button>
+    <button class="menu-item" role="menuitem" disabled={!canGoBack} on:click={() => { closeMenus(); onHistoryBack(); }}>
+      <span>{t("返回上一位置")}</span>
+    </button>
+    <button class="menu-item" role="menuitem" disabled={!canGoForward} on:click={() => { closeMenus(); onHistoryForward(); }}>
+      <span>{t("前进到下一位置")}</span>
+    </button>
+    <div class="menu-sep"></div>
     <button class="menu-item" role="menuitem" on:click={() => { onToggleHairline(); closeMenus(); }}>
       <span>{t("进度发丝线")}</span>
       <span class="menu-state">{hairline ? "✓" : ""}</span>
@@ -1494,6 +1509,13 @@
   }
   .menu-item:hover {
     background: var(--hover);
+  }
+  .menu-item:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  .menu-item:disabled:hover {
+    background: none;
   }
   .menu-state {
     color: var(--accent);

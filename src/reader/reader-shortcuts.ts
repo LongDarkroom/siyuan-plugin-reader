@@ -24,6 +24,9 @@ export type ShortcutAction =
   | "fontIncrease"
   | "fontDecrease"
   | "openSearch"
+  | "openGoTo"
+  | "historyBack"
+  | "historyForward"
   | "toggleBookmark"
   | "openTTS"
   | "openSettings"
@@ -95,6 +98,9 @@ export const READER_SHORTCUTS: ShortcutSpec[] = [
   // PgUp / PgDn：与 ←→ 同义（部分用户习惯用这两个键翻页）
   { action: "prevPage",       label: "上一页（PgUp）",         key: "PageUp", group: "nav" },
   { action: "nextPage",       label: "下一页（PgDn）",         key: "PageDown", group: "nav" },
+  { action: "openGoTo",       label: "去往位置",               ctrl: true, cmd: true, key: "g", group: "nav" },
+  { action: "historyBack",    label: "返回上一位置",            ctrl: true, cmd: true, key: "[", group: "nav" },
+  { action: "historyForward", label: "前进到下一位置",          ctrl: true, cmd: true, key: "]", group: "nav" },
   { action: "fontIncrease",   label: "字号 +",   ctrl: true, cmd: true,  key: "=", group: "view" },
   { action: "fontDecrease",   label: "字号 -",   ctrl: true, cmd: true,  key: "-", group: "view" },
   { action: "openSearch",     label: "搜索",     ctrl: true, cmd: true,  key: "f", group: "view" },

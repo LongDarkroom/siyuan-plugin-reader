@@ -16,6 +16,7 @@ import { logSwallow } from "../core/safe.ts";
 import { Protyle } from "siyuan";
 import { sanitizeHtml, stripIal, ensureBlockSeparators } from "./annotation-render.ts";
 import { configureKramdownLute, htmlToMd } from "./lute.ts";
+import { normalizeNoteText, patchInlineMarks } from "./note-md.ts";
 import { getLogger } from "../core/logger.ts";
 import { isTouchDevice } from "../core/env.ts";
 
@@ -548,7 +549,10 @@ export class AnnEditor {
         });
         const md = lute.BlockDOM2Md(clone.innerHTML).trim();
         // 2026-08-18：剥 IAL，防止块导出的 `{.: id="…" updated="…"}` 被存进 note
-        if (md) return stripIal(md);
+        // 2026-12-12：再过一次规范化 —— `BlockDOM2Md` 会把行内标记序列化成
+        // `<span data-type="strong">` 方言，而 `Md2BlockDOM` 吃 span 会退化成 HTML 块
+        // （整段失去结构、不能编辑）。统一转回 `**…**`，保证「存进去的 = 下次能渲染的」。
+        if (md) return normalizeNoteText(stripIal(md));
       } catch (e) {
         getLogger().warn("[REword-Ann] BlockDOM2Md 失败，回退 innerHTML", { error: e });
       }
@@ -560,14 +564,16 @@ export class AnnEditor {
           if (this.isPlaceholderEmpty(n)) n.remove();
         });
         html = tmp.innerHTML.trim();
-        if (html) return stripIal(htmlToKramdownOrSanitize(html));
+        if (html) return normalizeNoteText(stripIal(htmlToKramdownOrSanitize(html)), { fromHtml: true });
       }
       return "";
     }
     // contenteditable 回退模式
     const raw = this.el.innerHTML?.trim() || "";
     if (!raw) return "";
-    return stripIal(htmlToKramdownOrSanitize(raw.replace(/<br\s*\/?>$/i, "")));
+    return normalizeNoteText(stripIal(htmlToKramdownOrSanitize(raw.replace(/<br\s*\/?>$/i, ""))), {
+      fromHtml: true,
+    });
   }
 
   /** 写入初始内容（编辑已有批注时调用） */
@@ -577,14 +583,19 @@ export class AnnEditor {
     if (!p || !wysiwyg || !note) return;
     const lute = p.protyle.lute;
     try {
-      // 旧数据是 HTML（白名单标签）→ 先 HTML2Md 再渲染；新数据是 Kramdown 直接渲染
-      const isHtml = /<[a-z][\s\S]*>/i.test(note);
-      let md = isHtml ? lute.HTML2Md(note) : note;
+      // 2026-12-12（方案 A）：先过 note-md 规范化，再交给 Lute 出块。
+      //   - 网页粘贴的 HTML（`<div contenteditable="false">` 一类）在这里洗成 kramdown；
+      //   - `1. ### 标题` 这种畸形结构把标题提成独立块（卡片里不再折在列表缩进上）；
+      //   - 块结构仍由思源自己产 ⇒ 编辑态零风险（真块、真格式栏）。
+      let md = normalizeNoteText(note);
       // 开启 GFM Table 等完整 Kramdown 能力，避免表格被当成普通文本
       configureKramdownLute(lute);
       // 表格块前后需空行分隔，否则 Lute Md2BlockDOM 可能把表格与相邻文本合并解析
       md = ensureBlockSeparators(md || "");
       wysiwyg.innerHTML = lute.Md2BlockDOM(md);
+      // Lute 的 `**…**` 在中文弯引号旁会吐字面星号（离线实测），DOM 层补一次。
+      // 跳过代码块，保存时 BlockDOM2Md 会把它序列化回可再解析的形式，闭环自洽。
+      patchInlineMarks(wysiwyg);
       // 同 mount：触屏不做程序自动聚焦（异步栈 focus 弹不出 / 保不住虚拟键盘）
       if (!this.opts.readonly && this.opts.autoFocus !== false && !isTouchDevice()) this.focus();
     } catch (e) {
@@ -631,6 +642,12 @@ export class AnnEditor {
     try {
       if (!this.editable) {
         if (this.roSnap.length) return; // 幂等
+        // 思源自己用 `wysiwyg[data-readonly=true]` 表示只读（base.css 里 10+ 条规则据此隐藏
+        // 缩放点 / 块图标 hovers）。只压 contenteditable 不设它，那些「编辑态才该有」的
+        // 装饰会残留在速览卡里（悬停出现小图标）。两件事都做，缺一不可。
+        try {
+          wys.setAttribute("data-readonly", "true");
+        } catch (__swallowErr) { logSwallow(__swallowErr, "ann-editor.ts · data-readonly", "debug"); }
         const all: HTMLElement[] = [wys, ...Array.from(wys.querySelectorAll<HTMLElement>("[contenteditable]"))];
         for (const el of all) {
           const prev = el.getAttribute("contenteditable");
@@ -642,6 +659,9 @@ export class AnnEditor {
         const active = document.activeElement as HTMLElement | null;
         if (active && this.el.contains(active)) active.blur();
       } else {
+        try {
+          wys.removeAttribute("data-readonly");
+        } catch (__swallowErr) { logSwallow(__swallowErr, "ann-editor.ts · data-readonly 复位", "debug"); }
         for (const { el, prev } of this.roSnap) {
           if (prev === null) el.removeAttribute("contenteditable");
           else el.setAttribute("contenteditable", prev);

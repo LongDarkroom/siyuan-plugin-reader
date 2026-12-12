@@ -41,6 +41,9 @@ import { getLogger } from "../core/logger.ts";
   import { placeTip, TIP_DELAY_MS } from "./tooltip.ts";
   import { isHostDragActive, toHostPoint } from "./host-drag-bridge.ts";
   import BookToolbar from "./BookToolbar.svelte";
+  // 2026-12-12 选段「即时解释」小窗：就地弹卡，不再把选段投进右栏
+  import AiQuickCard from "./AiQuickCard.svelte";
+  import { runQuickAsk, composeNoteFromBlocks, quickAskTitle } from "../ai/quick-ask.ts";
   // 2026-12-02 左侧功能竖条（桌面档替代上下栏；手机档仍走原上下栏）
   import SideRail from "./SideRail.svelte";
   // 2026-11-06 统一线性图标：上下栏不再用字符/emoji 拼贴
@@ -358,6 +361,14 @@ import { getLogger } from "../core/logger.ts";
   // 2026-10-10 改造：把内联的 hint 面板 + 配套 CSS 抽到 ./ReaderHint.svelte 复用。
   // BookshelfView 同样用它，避免在两个 .svelte 里维护两套。
   import ReaderHint from "./ReaderHint.svelte";
+  // 2026-12-09：统一定位服务。目录 / 书签 / 搜索 / 进度条 / PDF 页码 / 内链 / 脚注
+  // 等入口不再各自拼 foliate 调用，统一描述「语义目标」交给 locator.ts。
+  import {
+    goToHistory,
+    goToLocator,
+    parseLocatorInput,
+    snapFractionToMarks,
+  } from "./locator.ts";
 
   // ============================================================
   // [DEBUG] REword 阅读器调试日志模块（Bug 排查专用）
@@ -866,6 +877,7 @@ import { getLogger } from "../core/logger.ts";
   let bookAuthor = "";
   let progressText = "";
   let progress = 0;
+  let progressPreviewTitle = "";
   let totalSections = 0;
   let opened = false;
   let errorMsg = "";
@@ -1331,6 +1343,13 @@ import { getLogger } from "../core/logger.ts";
     loadDocPickerApi().then((m) => (siyuanApiForPicker = m));
   }
   let showSearch = false;
+  // 2026-12-09：统一「去往」面板（页码 / 百分比 / 章名），桌面与手机共用。
+  let showGoTo = false;
+  let goToQuery = "";
+  let goToSelected = 0;
+  let goToInputEl: HTMLInputElement | null = null;
+  let canGoBack = false;
+  let canGoForward = false;
   /** 快捷键提示面板（2026-10-10 新增，按 `?` 唤出/ 再次按下收起） */
   let showShortcutHint = false;
   /**
@@ -1426,6 +1445,13 @@ import { getLogger } from "../core/logger.ts";
   let visibilityObserver: IntersectionObserver | null = null; // 页签可见性观察器：隐藏→显示时触发高亮重绘
   let annotationsDirty = true; // 标记「需要补绘批注高亮」；由 relocate（内容就绪）或兜底定时器清掉
   let tocItems: { title: string; href: string; level: number }[] = [];
+  $: goToMatches = (() => {
+    const query = goToQuery.trim().toLocaleLowerCase();
+    if (!query || parseLocatorInput(goToQuery, readerMode === "pdf" ? "page" : "percent")) return [];
+    return tocItems
+      .filter((item) => item.href && item.title.toLocaleLowerCase().includes(query))
+      .slice(0, 30);
+  })();
   // [2026-09-01] Phase 1:PDF 专用(目录同样形态,工具栏「第 N/T 页」用)
   let pdfTotalPages = 0;
   let pdfCurrentPage = 0;
@@ -1817,6 +1843,7 @@ import { getLogger } from "../core/logger.ts";
     // 打开任意抽屉时收起搜索 / 设置浮层（保持原 toggleToc 互斥行为，避免浮层叠放拥挤）
     if (activeDrawer) {
       showSearch = false;
+      showGoTo = false;
       showSettings = false;
     }
     // 打开「我的标记」时同时刷新书签 + 摘录两份数据（2026-09-03 半分半合：两者合并到同一抽屉）
@@ -1935,7 +1962,7 @@ import { getLogger } from "../core/logger.ts";
    */
   function hasModalOverlay(): boolean {
     return !!(
-      showSettings || showSearch || showMoreMenu || showShortcutHint ||
+      showSettings || showSearch || showGoTo || showMoreMenu || showShortcutHint ||
       showToc || showMarks || activeDrawer || showFootnote ||
       noteEditor.visible
     );
@@ -3275,9 +3302,7 @@ import { getLogger } from "../core/logger.ts";
         if (progress > 0) {
           setTimeout(() => {
             if (isDestroyed) return; // 2026-11-03 泄漏清理：组件销毁后不得再操作已死的 view
-            try {
-              view.goToFraction(progress);
-            } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · applyFlow", "debug"); }
+            void goToLocator(view, { kind: "fraction", fraction: progress }, locatorCtx());
           }, 60);
         }
       } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · applyFlow", "debug"); }
@@ -3395,18 +3420,24 @@ import { getLogger } from "../core/logger.ts";
         ttsTogglePlay();
         return;
       }
+      // Cmd/Ctrl+G 与 Cmd/Ctrl+[ / ]：iframe 与主文档各自接线，焦点在正文也可用。
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && k.toLowerCase() === "g") {
+        e.preventDefault();
+        e.stopPropagation();
+        void toggleGoToPanel();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && (k === "[" || k === "]")) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (k === "[") goBackInHistory();
+        else goForwardInHistory();
+        return;
+      }
       // F3 / Cmd+F：iframe 内按键不冒泡出主文档，需在 iframe 内自行响应
       if (k === "F3" || ((e.metaKey || e.ctrlKey) && k.toLowerCase() === "f")) {
         e.preventDefault();
-        showSearch = true;
-        showSettings = false;
-        showMoreMenu = false;
-        showToc = false;
-        setTimeout(() => {
-          try {
-            searchInput?.focus();
-          } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · onKeyDown", "debug"); }
-        }, 30);
+        openSearchPanel();
         return;
       }
       // 2026-10-10：? / Shift+/ 唤出快捷键面板。
@@ -4569,6 +4600,17 @@ import { getLogger } from "../core/logger.ts";
   }
 
   /**
+   * 定位上下文：只告诉 locator.ts「这本书长什么样」（总页数 / 总节数），
+   * 不掺任何临时 UI 状态，保证所有入口拿到的换算口径一致。
+   */
+  function locatorCtx() {
+    return {
+      totalPages: pdfTotalPages,
+      totalSections: view?.book?.sections?.length ?? totalSections,
+    };
+  }
+
+  /**
    * [2026-10-24] 目录落点重定向。calibre 等书把 TOC 锚点钉在章节插图页 <body> 上，
    * 正文标题在下一节，导致点目录落到章节「上方几页」。跳转前把落点改到该章节首个带 id 的标题。
    * - 书本身锚点已精确指向标题（正常 EPUB）→ 原样返回，零回归；
@@ -4624,44 +4666,27 @@ import { getLogger } from "../core/logger.ts";
         }
       }
       const target = await refineTocLandingHref(view, href);
-      await view.goTo(target);
+      await goToLocator(view, { kind: "href", href: target }, locatorCtx());
       showToc = false;
     } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · goToc", "debug"); }
   }
 
   /**
    * [2026-09-01] Phase 1:PDF 跳到指定页(工具栏「第 N/T 页」+ 大纲点击都用这个)
-   * - foliate 公开了 `view.goToFraction(frac)` 但没有 `goToPage` 直接接口
-   * - 兜底:用 iframe 内的 pdfjs viewer 派发 page 变更(优先)
-   * - 再兜底:fraction = (page - 1) / totalPages
+   *
+   * 2026-12-09：换算与执行统一交给 locator.ts —— 有总页数时走 fraction
+   * （与改前方案 A 一致），无总页数但已知 section 数时退 renderer.goTo 按
+   * 页下标精确落页（改前这里是一个永远不会命中的 goToPage 探测分支）。
    */
   async function goPdfPage(page: number): Promise<void> {
     if (!view || !page || page < 1) return;
     const targetPage = Math.min(page, pdfTotalPages || page);
-    // 方案 A:fraction 反推(对单/双页 spread 模式可能略不准,但能跳到大致位置)
-    if (pdfTotalPages > 0 && view.goToFraction) {
-      const frac = (targetPage - 1) / pdfTotalPages;
-      try {
-        await view.goToFraction(frac);
-        // 同步本地状态(下次 relocate 会校正)
-        pdfCurrentPage = targetPage;
-        const matchHref = `pdf-page-${targetPage}`;
-        if (activeHref !== matchHref) activeHref = matchHref;
-        return;
-      } catch { /* fallthrough */ }
-    }
-    // 方案 B:直接用 foliate-js 内部的 page jump(如果暴露)
-    if ((view as any).goToPage) {
-      try {
-        await (view as any).goToPage(targetPage);
-        pdfCurrentPage = targetPage;
-        return;
-      } catch { /* fallthrough */ }
-    }
-    // 方案 C:lastLocation 注入
-    if (view.lastLocation) {
-      view.lastLocation = { ...view.lastLocation, index: targetPage - 1 };
-    }
+    const res = await goToLocator(view, { kind: "page", page: targetPage }, locatorCtx());
+    if (!res.ok) return;
+    // 同步本地状态(下次 relocate 会校正)
+    pdfCurrentPage = targetPage;
+    const matchHref = `pdf-page-${targetPage}`;
+    if (activeHref !== matchHref) activeHref = matchHref;
   }
 
   /* ========= 2026-09-09 P1：矩形框选标注（图表/排版块 → 跳转链接 + 图片快照） =========
@@ -5188,6 +5213,15 @@ import { getLogger } from "../core/logger.ts";
       case "openSearch":
         openSearchPanel();
         return;
+      case "openGoTo":
+        void toggleGoToPanel();
+        return;
+      case "historyBack":
+        goBackInHistory();
+        return;
+      case "historyForward":
+        goForwardInHistory();
+        return;
       case "toggleBookmark":
         void toggleCurrentBookmark();
         return;
@@ -5510,7 +5544,7 @@ import { getLogger } from "../core/logger.ts";
     const idx = Math.max(0, Math.min(i, searchResults.length - 1));
     searchIndex = idx;
     try {
-      await view.goTo(searchResults[idx].cfi);
+      await goToLocator(view, { kind: "cfi", cfi: searchResults[idx].cfi }, locatorCtx());
     } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · goSearchResultAt", "debug"); }
   }
 
@@ -5568,6 +5602,19 @@ import { getLogger } from "../core/logger.ts";
     void view?.goRight?.();
   }
 
+  function syncNavigationHistory() {
+    canGoBack = !!view?.history?.canGoBack;
+    canGoForward = !!view?.history?.canGoForward;
+  }
+
+  function goBackInHistory() {
+    if (goToHistory(view, "back")) syncNavigationHistory();
+  }
+
+  function goForwardInHistory() {
+    if (goToHistory(view, "forward")) syncNavigationHistory();
+  }
+
   /* ================= 2026-10-25 P0-2：上/下一章跳转 =================
    * foliate 的 renderer.prevSection()/nextSection()（paginator.js:3917 与
    * fixed-layout.js:1804 双实现，EPUB 分页与 PDF 通吃）按 section index 跳，
@@ -5592,6 +5639,7 @@ import { getLogger } from "../core/logger.ts";
     settingsInitialTab = null;
     settingsInitialSub = null;
     showSearch = false;
+    showGoTo = false;
     showToc = false;
     // 2026-12-02：设置是**模态弹窗**（自带遮罩），底下的抽屉必须一起收，
     // 否则它会从弹窗左边露出来一截（原来只收了 showToc）。
@@ -5622,6 +5670,7 @@ import { getLogger } from "../core/logger.ts";
     settingsInitialTab = "translate";
     settingsInitialSub = null;
     showSearch = false;
+    showGoTo = false;
     showToc = false;
     // 竖条模式：面板是锚定的，另外两个抽屉不跟着收就会叠在同一落点上
     showMarks = false;
@@ -5637,6 +5686,7 @@ import { getLogger } from "../core/logger.ts";
     settingsInitialSub = "dict";
     showSettings = true;
     showSearch = false;
+    showGoTo = false;
     showToc = false;
     showMarks = false;
     activeDrawer = null;
@@ -5747,21 +5797,158 @@ import { getLogger } from "../core/logger.ts";
     onTopbarAi();
   }
 
-  /**
-   * 划词「问 AI」：把选段送到用户眼前的助手。
+  /* ================= 2026-12-12 选段「即时解释」小窗 =================
    *
-   * 桌面交给插件：已打开的 AI 页签优先，否则打开右栏；手机走全屏浮层。
-   * 章节号取当前章 —— 选段跨章续接的极端场景下定位会失败，面板会给出提示。
+   * 用户原话：读书时碰到不懂的词（「来苏儿是什么」），不想为了一个词去动右栏那套
+   * 上下文范围 / 多轮对话 / 输入框 —— 点一下，就地给一段解释，看完就关。
+   *
+   * 所以小窗刻意**不复用**右栏的 agent 管线：
+   *   · 一次提问、无历史、无工具（见 ai/quick-ask.ts）；
+   *   · 排版仍走思源 Lute（见 ai/quick-render.ts），和批注卡同一套观感；
+   *   · 卡片只做三件事：看答案 / 挑段 / 存批注，追问一律「去右栏」。
+   *
+   * 关键一点：点顶栏或卡内任意位置会让 iframe 里的选区失焦，
+   * 所以**打开那一刻就把选区快照下来**（text/cfi/rect/章节），之后只用快照。
    */
+  let aiq = {
+    visible: false,
+    word: "",
+    md: "",
+    loading: false,
+    error: "",
+    pinned: false,
+    anchorX: 0,
+    anchorY: 0,
+    place: "below" as ToolbarPlace,
+    // 选区快照：选区消失后仍然能存批注
+    text: "",
+    cfi: null as string | null,
+    rect: null as SelRect | null,
+    /** 打开时的章节号：换章就收起（同一个词换了语境，旧答案留着是误导） */
+    sectionIndex: -1,
+  };
+  let aiqAbort: AbortController | null = null;
+
+  /** 选区所在的段落/句子 —— 给模型一点语境，避免「来苏儿」被当成人名 */
+  function aiqContext(): string {
+    try {
+      const range = selInfo?.range;
+      if (!range) return "";
+      const node = range.startContainer;
+      const el = node.nodeType === 1 ? (node as Element) : (node as Node).parentElement;
+      const block = el?.closest?.("p, li, blockquote, td, th, h1, h2, h3, h4, h5, h6");
+      const txt = (block?.textContent || "").replace(/\s+/g, " ").trim();
+      return txt.slice(0, 320);
+    } catch (__swallowErr) {
+      logSwallow(__swallowErr, "ReaderView.svelte · aiqContext", "debug");
+      return "";
+    }
+  }
+
+  function closeAiQuick(): void {
+    try { aiqAbort?.abort(); } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · closeAiQuick", "debug"); }
+    aiqAbort = null;
+    if (!aiq.visible) return;
+    aiq = { ...aiq, visible: false, loading: false, md: "", error: "", pinned: false };
+  }
+
+  /** 划词「问 AI」：原地弹小窗，选中什么就解释什么 */
   function onSelAskAi() {
     const text = selToolbar.text?.trim();
-    closeSelToolbar();
+    const cfi = selInfo?.cfi ?? null;
+    const rect = lastSelRect ?? null;
     if (!text) return;
-    const quote: AiChatQuote = {
+    // 上一次的流还在跑就先掐掉，避免旧答案写进新窗口
+    try { aiqAbort?.abort(); } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · onSelAskAi · abort", "debug"); }
+    aiqAbort = null;
+    // 关掉划词工具栏并抑制它被 selectionchange 重建（与「批注」同一套做法）
+    hardCloseSelToolbar();
+    suppressNextCreateToolbar = true;
+
+    const settings = getAiSettings?.() ?? null;
+    if (!settings || !String(settings.baseUrl || "").trim()) {
+      toast(t("请先在设置里配置 AI 模型"));
+      return;
+    }
+
+    const anchor = rect
+      ? positionPopupNear(rect, 384, 320, "below")
+      : { x: (readerViewEl?.clientWidth ?? window.innerWidth) / 2, y: 60, place: "below" as ToolbarPlace };
+
+    aiq = {
+      visible: true,
+      word: quickAskTitle(text),
+      md: "",
+      loading: true,
+      error: "",
+      pinned: false,
+      anchorX: anchor.x,
+      anchorY: anchor.y,
+      place: anchor.place,
       text,
+      cfi,
+      rect,
+      sectionIndex: currentSectionIndex,
+    };
+    void runAiQuickAsk(settings, { text, context: aiqContext(), bookTitle: meta?.title || title, chapterTitle: resolveChapterTitle(currentSectionIndex) || chapterLabel });
+  }
+
+  /** 跑一次提问；流式增量写进 aiq.md，结束补一次收尾 */
+  async function runAiQuickAsk(settings: AiSettings, input: { text: string; context?: string; bookTitle?: string; chapterTitle?: string }): Promise<void> {
+    const ctrl = new AbortController();
+    aiqAbort = ctrl;
+    aiq = { ...aiq, loading: true, error: "", md: "" };
+    let acc = "";
+    try {
+      const res = await runQuickAsk({
+        input,
+        settings,
+        signal: ctrl.signal,
+        onToken: (chunk) => {
+          acc += chunk;
+          // 每个 token 都重建对象会让整棵卡片 diff 一遍，节流到 ~60ms 一帧
+          if (!aiqThrottle) {
+            aiqThrottle = setTimeout(() => {
+              aiqThrottle = null;
+              if (aiq.visible) aiq = { ...aiq, md: acc };
+            }, 60);
+          }
+        },
+      });
+      if (ctrl.signal.aborted) return;
+      if (!res.ok) {
+        aiq = { ...aiq, loading: false, md: acc, error: res.error || t("生成失败，请稍后重试") };
+        return;
+      }
+      aiq = { ...aiq, loading: false, md: res.content || acc };
+    } catch (e: any) {
+      if (ctrl.signal.aborted) return;
+      aiq = { ...aiq, loading: false, error: String(e?.message || e || t("生成失败，请稍后重试")) };
+    } finally {
+      if (aiqAbort === ctrl) aiqAbort = null;
+    }
+  }
+  let aiqThrottle: any = null;
+
+  function aiqRetry(): void {
+    const settings = getAiSettings?.() ?? null;
+    if (!settings) { toast(t("请先在设置里配置 AI 模型")); return; }
+    void runAiQuickAsk(settings, {
+      text: aiq.text,
+      context: aiqContext(),
+      bookTitle: meta?.title || title,
+      chapterTitle: resolveChapterTitle(currentSectionIndex) || chapterLabel,
+    });
+  }
+
+  /** 追问去右栏：把同一条选段合同右栏的 quote 语义送过去 */
+  function aiqToDock(): void {
+    const quote: AiChatQuote = {
+      text: aiq.text,
       sectionIndex: currentSectionIndex,
       chapterTitle: resolveChapterTitle(currentSectionIndex) || chapterLabel || undefined,
     };
+    closeAiQuick();
     if (!aiOverlay) {
       retractChromeForAi();
       onAskAiInDock?.(bookId, quote);
@@ -5769,6 +5956,77 @@ import { getLogger } from "../core/logger.ts";
     }
     if (!showAiPanel) toggleAiPanel();
     void tick().then(() => aiPanelComp?.addQuote?.(quote));
+  }
+
+  /**
+   * 小窗「存为批注」：把答案（整篇或挑中的几段）预填进批注编辑器。
+   * 已有批注 → 追加进同一条（不新建第二条重复批注）；
+   * 没有 → 新建一条，cfi/text 用打开小窗那一刻的快照（此刻选区多半已经没了）。
+   */
+  function aiqSaveNote(e: CustomEvent<{ blocks: string[] }>): void {
+    const prefill = composeNoteFromBlocks(e.detail?.blocks || []);
+    if (!prefill) return;
+    const cfi = aiq.cfi;
+    const text = aiq.text;
+    const rect = aiq.rect;
+    if (!cfi || !text) { toast(t("请先选中文本")); return; }
+    closeAiQuick();
+    suppressNextCreateToolbar = true;
+    if (!annStore) { try { annStore = getAnnotationStore(); } catch { annStore = null; } }
+    const existing = bookId && annStore ? annStore.getByCfi(bookId, cfi, true) : null;
+    if (existing) {
+      openNoteEditorForRecord({ id: existing.id, cfi: existing.cfi || cfi, color: existing.color || lastColor }, rect, prefill);
+      return;
+    }
+    const pos = rect
+      ? positionPopupNear(rect, NOTE_CARD_W, 190)
+      : { x: (readerViewEl?.clientWidth ?? window.innerWidth) / 2, y: 80, place: "below" as ToolbarPlace };
+    traceNoteOpen("ai-quick");
+    noteEditFromViewer = false;
+    noteEditor = {
+      visible: true,
+      x: pos.x,
+      y: pos.y,
+      mode: "create",
+      id: null,
+      cfi,
+      text,
+      style: lastStyle,
+      color: lastColor,
+      note: prefill,
+      group: lastGroup,
+      time: "",
+      labels: [],
+      styleLabel: t("直线"),
+      place: pos.place,
+      anchor: rect,
+    };
+    void beginNoteCardLayout();
+  }
+
+  /** 点窗口外收起（固定后不响应）；用捕获阶段，避免被层内 stopPropagation 吞掉 */
+  function onAiQuickOutside(ev: PointerEvent): void {
+    if (!aiq.visible || aiq.pinned) return;
+    const tgt = ev.target as HTMLElement | null;
+    if (!tgt) return;
+    if (tgt.closest?.(".aiq-card")) return;
+    // 点「问 AI」按钮本身不算外部点击（否则开完立刻关）
+    if (tgt.closest?.(".reader-sel-toolbar")) return;
+    if (readerViewEl && !readerViewEl.contains(tgt)) return; // 思源菜单等宿主 UI
+    closeAiQuick();
+  }
+
+  /** Esc 关闭（固定态也关：图钉只挡「点外部」和翻页） */
+  function onAiQuickKeydown(ev: KeyboardEvent): void {
+    if (!aiq.visible) return;
+    if (ev.key !== "Escape") return;
+    ev.stopPropagation();
+    closeAiQuick();
+  }
+
+  /** 翻章/换书时收起：同一个词换了语境，旧答案留着是误导 */
+  function autoCloseAiQuick(): void {
+    if (aiq.visible && !aiq.pinned) closeAiQuick();
   }
 
   /** 面板「定位原文」：在当前章查找引用并跳转（只读，不产生高亮） */
@@ -5779,7 +6037,7 @@ import { getLogger } from "../core/logger.ts";
     const loc: any = await locateQuoteInSection(quote, idx);
     if (!loc?.ok) return { ok: false as const, error: loc?.error || "quote_not_found" };
     try {
-      await (view as any)?.goTo(loc.cfi);
+      await goToLocator(view, { kind: "cfi", cfi: loc.cfi }, locatorCtx());
     } catch (__swallowErr) {
       logSwallow(__swallowErr, "ReaderView.svelte · onAiLocate · goTo", "warn");
       return { ok: false as const, error: "goto_failed" };
@@ -5800,6 +6058,7 @@ import { getLogger } from "../core/logger.ts";
     showSearch = !showSearch;
     if (showSearch) {
       showSettings = false;
+      showGoTo = false;
       showToc = false;
       // 2026-12-02：原来只收 showToc，漏了「我的标记」——
       // 两个面板会叠在同一个落点上（后画的盖住前一个），尾巴指哪个都说不清。
@@ -5966,6 +6225,7 @@ import { getLogger } from "../core/logger.ts";
     if (except !== "marks") showMarks = false;
     if (except !== "toc") showToc = false;
     if (except !== "search") showSearch = false;
+    if (except !== "goto") showGoTo = false;
     if (except !== "settings") showSettings = false;
     // 2026-10-24 移动端适配 Phase 2.1：⋯ 溢出菜单纳入互斥体系
     if (except !== "more") showMoreMenu = false;
@@ -5973,7 +6233,8 @@ import { getLogger } from "../core/logger.ts";
 
   /** 在当前页加/删书签（同位置再点一次即移除） */
   async function toggleCurrentBookmark() {
-    const cfi = currentCfi();
+    // 翻页动画期间 lastLocation 仍是上一页；书签必须取当前视口实际可见字符。
+    const cfi = visibleCfiNow();
     if (!cfi) {
       toast(t("还拿不到当前位置，翻一页再试"));
       return;
@@ -5991,7 +6252,7 @@ import { getLogger } from "../core/logger.ts";
   async function jumpBookmark(bm: BookMark) {
     showMarks = false;
     try {
-      await (view as any)?.goTo(bm.cfi);
+      await goToLocator(view, { kind: "cfi", cfi: bm.cfi }, locatorCtx());
     } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · jumpBookmark", "warn"); }
   }
 
@@ -6007,7 +6268,7 @@ import { getLogger } from "../core/logger.ts";
     // EPUB 仍走 goTo(cfi)。
     if (it?.cfi && !isPdfBook()) {
       try {
-        await (view as any)?.goTo(it.cfi);
+        await goToLocator(view, { kind: "cfi", cfi: it.cfi }, locatorCtx());
         return;
       } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · jumpAnnot(cfi)", "warn"); }
     }
@@ -6660,8 +6921,7 @@ import { getLogger } from "../core/logger.ts";
             pushNoteTrace("relayout-anchor skip: note editing");
             return;
           }
-          try { void view?.goTo(anchor); }
-          catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · scheduleReaderRelayout goTo", "debug"); }
+          void goToLocator(view, { kind: "cfi", cfi: anchor }, locatorCtx());
           // 2026-11-20：回锚后再确认一次。重排是异步的（ResizeObserver →
           // render → scrollToAnchor），goTo 之后 foliate 还可能再 render 一轮，
           // 若它把位置甩到锚点之前，视觉上就是「莫名往回翻一页」。
@@ -6696,7 +6956,7 @@ import { getLogger } from "../core/logger.ts";
       const target: Range | null = resolved.anchor?.(doc) ?? null;
       if (!target || target.startContainer?.ownerDocument !== doc) return;
       const cmp = curRange.compareBoundaryPoints(Range.START_TO_START, target);
-      if (cmp < 0) void view?.goTo(anchorCfi);
+      if (cmp < 0) void goToLocator(view, { kind: "cfi", cfi: anchorCfi }, locatorCtx());
     } catch (__swallowErr) {
       logSwallow(__swallowErr, "ReaderView.svelte · verifyRelayoutAnchor", "debug");
     }
@@ -8684,22 +8944,40 @@ import { getLogger } from "../core/logger.ts";
 
   /* ================= 进度条 ================= */
 
+  function progressTargetTitle(fraction: number): string {
+    if (readerMode === "pdf" && pdfTotalPages > 0) {
+      const page = Math.min(pdfTotalPages, Math.floor(fraction * pdfTotalPages) + 1);
+      return t("第 {n} 页", { n: page });
+    }
+    let label = "";
+    for (const mark of chapterMarks) {
+      if (mark.left <= fraction * 100 + 0.001) label = mark.title;
+      else break;
+    }
+    return label || t("全书开头");
+  }
+
   function onProgressInput(e: Event) {
     dragging = true;
-    const v = Number((e.target as HTMLInputElement).value) / 1000;
+    const input = e.target as HTMLInputElement;
+    const raw = Number(input.value) / 1000;
+    const v = snapFractionToMarks(raw, chapterMarks.map((mark) => mark.left / 100));
+    if (v !== raw) input.value = String(Math.round(v * 1000));
     progress = v;
     progressText = fmtPct(v);
+    progressPreviewTitle = progressTargetTitle(v);
   }
 
   function onProgressChange(e: Event) {
-    const v = Number((e.target as HTMLInputElement).value) / 1000;
+    const input = e.target as HTMLInputElement;
+    const raw = Number(input.value) / 1000;
+    const v = snapFractionToMarks(raw, chapterMarks.map((mark) => mark.left / 100));
     dragging = false;
+    progressPreviewTitle = "";
     progress = v;
     progressText = fmtPct(v);
     if (view) {
-      try {
-        view.goToFraction(v);
-      } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · onProgressChange", "debug"); }
+      void goToLocator(view, { kind: "fraction", fraction: v }, locatorCtx());
     }
   }
 
@@ -8751,6 +9029,8 @@ import { getLogger } from "../core/logger.ts";
       showSearch = false;
     }
     showSettings = false;
+    showGoTo = false;
+    goToQuery = "";
     // 2026-10-24 移动端适配 Phase 2.1：⋯ 溢出菜单随统一收起链路关闭
     showMoreMenu = false;
     showFootnote = false;
@@ -8795,7 +9075,7 @@ import { getLogger } from "../core/logger.ts";
     // 2026-08-30 修复：守卫必须覆盖三个抽屉（此前只查 showToc，导致书签/摘录抽屉
     // 开着时点空白不会收起）；activeDrawer 也纳入，避免状态残留时漏关。
     // 2026-11-06：顶/底栏开着也算「有东西要收」，否则点页边距空白收不起两栏。
-    if (!topBarRevealed && !bottomBarRevealed && !showToc && !showMarks && !showSettings && !showSearch && !showMoreMenu && !showFootnote && !selToolbar.visible && !noteEditor.visible && !activeDrawer) return;
+    if (!topBarRevealed && !bottomBarRevealed && !showToc && !showMarks && !showSettings && !showSearch && !showGoTo && !showMoreMenu && !showFootnote && !selToolbar.visible && !noteEditor.visible && !activeDrawer) return;
     const t = _e.target as Element | null;
     if (!t) return;
     dbg.event("onContainerMouseDown", "▶ 入口", { target: t.tagName + "." + (typeof t.className === "string" ? t.className : ""), selVisible: selToolbar.visible, mode: selToolbar.mode });
@@ -12439,7 +12719,7 @@ import { getLogger } from "../core/logger.ts";
       tries++;
     }
     try {
-      await (view as any)?.goTo(cfi);
+      await goToLocator(view, { kind: "cfi", cfi }, locatorCtx());
     } catch (e) {
       console.warn("[REword] focusAnnotation goTo 失败:", e);
     }
@@ -12659,6 +12939,9 @@ import { getLogger } from "../core/logger.ts";
     if (e.button !== 0) return;
     // 每次点击重置抑制标志（与父文档 onContainerMouseDown 一致，独立判断每次点击）
     suppressNextCreateToolbar = false;
+    // 2026-12-12：点正文 = 点小窗外部（iframe 内的事件不会冒泡到父文档，
+    // 小窗那边挂的 document pointerdown 覆盖不到这里）。固定态不收。
+    if (aiq.visible && !aiq.pinned) closeAiQuick();
     // 早退 gate 必须把「瞬时浮层」也算进来：只查工具栏/批注卡的话，
     // 抽屉单独开着时这条路径根本走不到下面的判定（正是上面那个 bug 的一半）。
     // 2026-12-06 P1：改问统一判定（含模态浮层 + 划词工具栏 + 词典气泡 + 灯箱），
@@ -12853,12 +13136,87 @@ import { getLogger } from "../core/logger.ts";
    */
   function openSearchPanel() {
     showSearch = true;
+    showGoTo = false;
     showSettings = false;
     showMoreMenu = false;
     showToc = false;
     setTimeout(() => {
       try { searchInput?.focus(); } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · onGlobalKey", "debug"); }
     }, 30);
+  }
+
+  /** 统一「去往」：数字按当前书籍类型解释，其余文本作为章名筛选。 */
+  async function toggleGoToPanel() {
+    if (showGoTo) {
+      closeGoToPanel();
+      return;
+    }
+    showGoTo = true;
+    goToQuery = "";
+    goToSelected = 0;
+    showSearch = false;
+    showSettings = false;
+    showMoreMenu = false;
+    showToc = false;
+    showMarks = false;
+    activeDrawer = null;
+    ensureTopBarForPopover();
+    await tick();
+    // 手机不抢焦点：自动弹键盘会触发正文重排，用户需要时再点输入框。
+    if (!isMobile()) goToInputEl?.focus();
+  }
+
+  function closeGoToPanel() {
+    showGoTo = false;
+    goToQuery = "";
+    goToSelected = 0;
+    releaseTopBarForPopover();
+  }
+
+  async function selectGoToChapter(href: string) {
+    closeGoToPanel();
+    await goToc(href);
+  }
+
+  async function submitGoTo() {
+    if (!view || !goToQuery.trim()) return;
+    const target = parseLocatorInput(goToQuery, readerMode === "pdf" ? "page" : "percent");
+    if (target) {
+      closeGoToPanel();
+      if (target.kind === "page") {
+        await goPdfPage(target.page);
+      } else {
+        const result = await goToLocator(view, target, locatorCtx());
+        if (!result.ok) toast(t("无法跳转到该位置"), 1800, "error");
+      }
+      return;
+    }
+    const item = goToMatches[Math.min(goToSelected, goToMatches.length - 1)];
+    if (item) {
+      await selectGoToChapter(item.href);
+      return;
+    }
+    toast(t("未找到匹配的位置"), 1800, "error");
+  }
+
+  function onGoToKeydown(e: KeyboardEvent) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeGoToPanel();
+      return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (!goToMatches.length) return;
+      e.preventDefault();
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      goToSelected = (goToSelected + delta + goToMatches.length) % goToMatches.length;
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void submitGoTo();
+    }
   }
 
   /** 提示条类型（2026-11-03）：error 用于失败提示，加红色描边以便一眼分辨。 */
@@ -13167,6 +13525,9 @@ import { getLogger } from "../core/logger.ts";
     // 而工具栏/批注卡坐标是创建时一次性写死的 → 视觉「脱钩」。监听 relocate（滚动/翻页即触发），
     // 统一收起所有瞬时浮层，符合「滚动=放弃临时浮层」心智模型，并消除错位。
     view.addEventListener("relocate", onRelocate);
+    // 定位历史由 foliate 自己维护；index-change 同步顶栏前进/后退可用态。
+    view.history?.addEventListener("index-change", syncNavigationHistory);
+    syncNavigationHistory();
     // 2026-08-26 退回 foliate 原生管线：高亮由 foliate 的 create-overlay 事件 +
     // view.addAnnotation 内部 overlayer 管理，无需我们自建 SVG 层，也无需初始全量自绘。
     // 页签重新可见时：foliate 的 overlayer 随 iframe 持久存在；若 iframe 被销毁重建，
@@ -13204,6 +13565,7 @@ import { getLogger } from "../core/logger.ts";
     view.removeEventListener("hover-annotation-end", closePeekSoon);
     view.removeEventListener("link", onBookLink);
     view.removeEventListener("relocate", onRelocate);
+    view.history?.removeEventListener("index-change", syncNavigationHistory);
     if (visibilityObserver) {
       visibilityObserver.disconnect();
       visibilityObserver = null;
@@ -13216,6 +13578,9 @@ import { getLogger } from "../core/logger.ts";
    *  也契合「滚动=放弃临时浮层」的心理模型。注：此事不含 TOC/设置/搜索等常驻面板。 */
   function onRelocate() {
     hideTip(); // 换页后按钮可能被卸载/移位，提示必须立即收起
+    // 2026-12-12：小窗跟着章节走 —— 只有**真的换章**才收，重排/字体回流这类
+    // 伪 relocate 不动它（答案还在屏幕上，收掉反而像自己消失了）。
+    if (aiq.visible && !aiq.pinned && aiq.sectionIndex !== currentSectionIndex) closeAiQuick();
     // 2026-10-14 伪 relocate 防御：思源按 Shift 时（shiftIsPressed + body--shift-pressed +
     // 强制刷新浮窗）会引起书页布局抖动 → foliate 发 relocate → 误走「滚动=收起全部浮层」，
     // 批注卡在输入中被关。判别：Shift 模式期间，或「无真实滚动(>800ms) 且焦点在批注输入框」
@@ -13380,7 +13745,7 @@ import { getLogger } from "../core/logger.ts";
         closeFootnote();
         try {
           const t = await view?.book?.resolveHref?.(href);
-          if (t) await view?.goTo?.(href);
+          if (t) await goToLocator(view, { kind: "href", href }, locatorCtx());
         } catch (e) {
           logSwallow(e, "ReaderView.svelte · showFootnoteFor 降级跳转", "debug");
         }
@@ -13637,7 +14002,7 @@ import { getLogger } from "../core/logger.ts";
     if (resolvedHref) {
       mainTried = true;
       try {
-        await view?.goTo?.(resolvedHref);
+        await goToLocator(view, { kind: "href", href: resolvedHref }, locatorCtx());
       } catch (e) {
         // 2026-10-28：异常必须可见（此前 debug 级被 Chromium 默认隐藏，
         // 主路若在 pushState/解析处抛错会完全隐形）
@@ -13659,7 +14024,11 @@ import { getLogger } from "../core/logger.ts";
       }
       const obs2 = observeRelocateOnce(view, 3000);
       try {
-        await view?.renderer?.goTo?.(target);
+        await goToLocator(
+          view,
+          { kind: "section", index: target.index, anchor: target.anchor },
+          locatorCtx()
+        );
       } catch (e2) {
         console.warn("[REword] 脚注跳转异常（兜底 renderer.goTo）", e2);
       }
@@ -13711,7 +14080,7 @@ import { getLogger } from "../core/logger.ts";
     e.stopPropagation();
     closeFootnote();
     try {
-      await view?.goTo?.(full);
+      await goToLocator(view, { kind: "href", href: full }, locatorCtx());
     } catch (err) {
       logSwallow(err, "ReaderView.svelte · onFootnoteBodyClick goTo", "debug");
     }
@@ -14408,7 +14777,12 @@ import { getLogger } from "../core/logger.ts";
    * 纯高亮（note 为空或等于选中文本）的 note 预填为空 —— 历史数据会把选中词回填进
    * note，直接显示会让人以为「已经有批注了」。
    */
-  function openNoteEditorForRecord(rec: { id: string; cfi: string; color: string }, rect?: SelRect | null) {
+  function openNoteEditorForRecord(
+    rec: { id: string; cfi: string; color: string },
+    rect?: SelRect | null,
+    /** 追加进这条批注的正文（小窗「存为批注」用：AI 解释接在用户原文后面） */
+    extraNote?: string
+  ) {
     cancelPendingClose();
     if (!annStore) { try { annStore = getAnnotationStore(); } catch { annStore = null; } }
     const stored = annStore?.get(rec.id);
@@ -14428,7 +14802,12 @@ import { getLogger } from "../core/logger.ts";
       visible: true, x: pos.x, y: pos.y, mode: "create",
       id: stored.id, cfi,
       text: stored.selectedText ?? stored.note ?? "",
-      note: pure ? "" : (stored.note ?? ""),
+      note: (() => {
+        const base = pure ? "" : (stored.note ?? "");
+        const add = (extraNote || "").trim();
+        if (!add) return base;
+        return base ? `${base}\n\n${add}` : add;
+      })(),
       style, color,
       group: stored.group ?? "未分组",
       time: fmtTime(stored.updatedAt || stored.createdAt),
@@ -16646,6 +17025,9 @@ import { getLogger } from "../core/logger.ts";
     tipMq?.addEventListener?.("change", tipMqHandler);
     // 浮层自身或宿主容器滚动时，锚点位置失效 ⇒ 立即收起（iframe 内的滚动由 onRelocate 兜底）。
     document.addEventListener("scroll", hideTip, true);
+    // 2026-12-12：小窗「点外部收起」「Esc 关闭」。捕获阶段挂，避免被层内 stopPropagation 吞掉。
+    document.addEventListener("pointerdown", onAiQuickOutside, true);
+    window.addEventListener("keydown", onAiQuickKeydown, true);
     // 宿主分屏拖拽兜底（B）：捕获阶段先于思源挂在 document 上的拖拽 mousemove。
     document.addEventListener("mousemove", healStaleHostDrag, true);
     // 整页重载/关窗时 Svelte onDestroy 不会跑，靠 pagehide 把防抖中的进度尽量写盘。
@@ -16874,6 +17256,10 @@ import { getLogger } from "../core/logger.ts";
     cancelTipTimer();
     if (tipMq && tipMqHandler) tipMq.removeEventListener?.("change", tipMqHandler);
     document.removeEventListener("scroll", hideTip, true);
+    document.removeEventListener("pointerdown", onAiQuickOutside, true);
+    window.removeEventListener("keydown", onAiQuickKeydown, true);
+    try { aiqAbort?.abort(); } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · onDestroy · aiqAbort", "debug"); }
+    if (aiqThrottle) { clearTimeout(aiqThrottle); aiqThrottle = null; }
     document.removeEventListener("mousemove", healStaleHostDrag, true);
     window.removeEventListener("pagehide", flushProgressOnPageHide);
     document.removeEventListener("visibilitychange", onProgressVisibilityChange);
@@ -17137,6 +17523,11 @@ import { getLogger } from "../core/logger.ts";
       onMarks={() => void toggleDrawer("marks")}
       onAi={onTopbarAi}
       onSearch={toggleSearch}
+      onGoTo={() => void toggleGoToPanel()}
+      onHistoryBack={goBackInHistory}
+      onHistoryForward={goForwardInHistory}
+      {canGoBack}
+      {canGoForward}
       onSettings={toggleSettings}
       onImmersive={toggleImmersive}
       onSelectView={selectBilingualView}
@@ -17169,6 +17560,20 @@ import { getLogger } from "../core/logger.ts";
         title={mobileOverlay ? t("返回书架") : (onCloseTab ? t("关闭阅读（书架在侧边栏）") : t("返回书架"))}
         on:click={() => (mobileOverlay ? onBack?.() : (onCloseTab ? onCloseTab() : onBack?.()))}
       ><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.back}</svg></button>
+      <button
+        class="reader-btn reader-chrome-btn reader-history-btn"
+        title={t("返回上一位置（⌘[ / Ctrl+[）")}
+        aria-label={t("返回上一位置")}
+        disabled={!canGoBack}
+        on:click={goBackInHistory}
+      ><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.chevronLeft}</svg></button>
+      <button
+        class="reader-btn reader-chrome-btn reader-history-btn"
+        title={t("前进到下一位置（⌘] / Ctrl+]）")}
+        aria-label={t("前进到下一位置")}
+        disabled={!canGoForward}
+        on:click={goForwardInHistory}
+      ><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.chevronRight}</svg></button>
       <button
         class="reader-btn reader-drawer-anchor reader-chrome-btn"
         data-drawer-anchor="toc"
@@ -17247,6 +17652,13 @@ import { getLogger } from "../core/logger.ts";
           class:reader-btn-active={showSettings}
           on:click={toggleSettings}
         ><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.settings}</svg></button>
+        <button
+          class="reader-btn reader-chrome-btn"
+          title={t("去往位置（⌘G / Ctrl+G）")}
+          aria-label={t("去往位置")}
+          class:reader-btn-active={showGoTo}
+          on:click={() => void toggleGoToPanel()}
+        ><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.locate}</svg></button>
         <button
           class="reader-btn reader-chrome-btn"
           title={t("搜索全书（F3 / ⌘F）")}
@@ -17772,6 +18184,64 @@ import { getLogger } from "../core/logger.ts";
     </div>
   {/if}
 
+  {#if showGoTo}
+    <div
+      class="reader-popover reader-goto"
+      data-dismiss-ignore
+      role="dialog"
+      aria-label={t("去往位置")}
+      on:wheel|stopPropagation
+    >
+      <div class="reader-popover-title reader-goto-title">
+        <span>{t("去往位置")}</span>
+        <button class="reader-mini-btn" title={t("关闭")} aria-label={t("关闭")} on:click={closeGoToPanel}>
+          <svg class="reader-annot-icon" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.close}</svg>
+        </button>
+      </div>
+      <div class="reader-goto-input-row">
+        <input
+          bind:this={goToInputEl}
+          bind:value={goToQuery}
+          class="reader-search-input reader-goto-input"
+          type="text"
+          autocomplete="off"
+          placeholder={readerMode === "pdf" ? t("页码或章节名") : t("百分比或章节名")}
+          aria-label={t("去往位置")}
+          on:input={() => (goToSelected = 0)}
+          on:keydown={onGoToKeydown}
+        />
+        <button class="reader-mini-btn reader-goto-submit" disabled={!goToQuery.trim()} on:click={() => void submitGoTo()}>
+          {t("前往")}
+        </button>
+      </div>
+      <div class="reader-goto-hint">
+        {readerMode === "pdf"
+          ? t("输入页码（如 42），或按章名筛选；Enter 前往，↑↓ 选择章节")
+          : t("输入百分比（如 42%），或按章名筛选；Enter 前往，↑↓ 选择章节")}
+      </div>
+      {#if goToQuery.trim() && !parseLocatorInput(goToQuery, readerMode === "pdf" ? "page" : "percent")}
+        {#if goToMatches.length}
+          <div class="reader-goto-results" role="listbox" aria-label={t("匹配章节")}>
+            {#each goToMatches as item, index (item.href + "-" + index)}
+              <button
+                class="reader-goto-result"
+                class:active={index === goToSelected}
+                role="option"
+                aria-selected={index === goToSelected}
+                on:click={() => void selectGoToChapter(item.href)}
+              >
+                <span>{item.title || t("正文")}</span>
+                <small>{tocRowMeta(item)}</small>
+              </button>
+            {/each}
+          </div>
+        {:else}
+          <div class="reader-goto-empty">{t("没有匹配的章节")}</div>
+        {/if}
+      {/if}
+    </div>
+  {/if}
+
   {#if showMoreMenu}
     <!-- 2026-10-24 移动端适配 Phase 2.1：紧凑顶栏 ⋯ 溢出菜单。
          复用 .reader-popover（点空白收起走 onContainerMouseDown 的 .reader-popover 豁免 +
@@ -17808,6 +18278,16 @@ import { getLogger } from "../core/logger.ts";
       </button>
       <button class="reader-more-item" role="menuitem" on:click={onMoreSearch}>
         <span>🔍 {t("搜索全书（F3 / ⌘F）")}</span>
+      </button>
+      <button class="reader-more-item" role="menuitem" on:click={() => { showMoreMenu = false; void toggleGoToPanel(); }}>
+        <span>{t("去往位置")}</span>
+        <span class="reader-more-item-state">{shortcutMac ? "⌘G" : "Ctrl+G"}</span>
+      </button>
+      <button class="reader-more-item" role="menuitem" disabled={!canGoBack} on:click={() => { showMoreMenu = false; goBackInHistory(); }}>
+        <span>{t("返回上一位置")}</span>
+      </button>
+      <button class="reader-more-item" role="menuitem" disabled={!canGoForward} on:click={() => { showMoreMenu = false; goForwardInHistory(); }}>
+        <span>{t("前进到下一位置")}</span>
       </button>
       {#if !mobileOverlay}
         <button class="reader-more-item" role="menuitem" on:click={onMoreImmersive}>
@@ -18116,6 +18596,16 @@ import { getLogger } from "../core/logger.ts";
     <button class="reader-btn reader-chrome-btn reader-chrome-btn-sm" title={t("上一章（Alt+←）")} on:click={goPrevChapter}><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.prevChapter}</svg></button>
     <button class="reader-btn reader-chrome-btn" title={t("上一页")} on:click={turnPrev}><svg class="reader-ic" viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.chevronLeft}</svg></button>
     <div class="reader-progress-wrap">
+      {#if dragging}
+        <div
+          class="reader-progress-preview"
+          style="left:{Math.min(90, Math.max(10, progress * 100))}%"
+          aria-hidden="true"
+        >
+          <span>{progressPreviewTitle}</span>
+          <b>{progressText}</b>
+        </div>
+      {/if}
       {#if chapterMarks.length}
         {#each chapterMarks as m (m.left)}
           <span
@@ -18132,7 +18622,8 @@ import { getLogger } from "../core/logger.ts";
         max="1000"
         value={Math.round(progress * 1000)}
         style="--progress: {progress * 100}%"
-        title={[progressText, etaText, remainingText].filter(Boolean).join(" · ")}
+        title={dragging ? undefined : [progressText, etaText, remainingText].filter(Boolean).join(" · ")}
+        aria-valuetext={dragging ? `${progressPreviewTitle} ${progressText}` : progressText}
         on:input={onProgressInput}
         on:change={onProgressChange}
       />
@@ -18621,6 +19112,29 @@ import { getLogger } from "../core/logger.ts";
       <!-- annEditor 卡片内容已移除（无调用方） -->
 
   </div><!-- /.reader-floating-layer -->
+
+  <!-- 2026-12-12 选段「即时解释」小窗。
+       刻意放在 .reader-floating-layer **外面**：那层 z-index:2，压不过顶栏/底栏（5），
+       而小窗要盖住正文、又不能被顶栏切掉。 -->
+  <AiQuickCard
+    visible={aiq.visible}
+    word={aiq.word}
+    md={aiq.md}
+    loading={aiq.loading}
+    error={aiq.error}
+    pinned={aiq.pinned}
+    sheet={isMobile() && isPhoneBreakpoint(viewportBp)}
+    anchorX={aiq.anchorX}
+    anchorY={aiq.anchorY}
+    place={aiq.place}
+    viewW={readerViewEl?.clientWidth ?? 1024}
+    viewH={readerViewEl?.clientHeight ?? 800}
+    on:close={closeAiQuick}
+    on:pin={() => (aiq = { ...aiq, pinned: !aiq.pinned })}
+    on:toDock={aiqToDock}
+    on:retry={aiqRetry}
+    on:saveNote={aiqSaveNote}
+  />
 
   {#if toastMsg}
     <div class="reader-toast" class:reader-toast--error={toastKind === "error"}>
@@ -19557,6 +20071,16 @@ import { getLogger } from "../core/logger.ts";
   }
   .reader-btn:hover {
     background: var(--b3-theme-background-light, rgba(0, 0, 0, 0.06));
+  }
+  .reader-btn:disabled,
+  .reader-more-item:disabled,
+  .reader-mini-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  .reader-btn:disabled:hover,
+  .reader-more-item:disabled:hover {
+    background: none;
   }
   /* 2026-11-06 统一图标语言：上下栏全部改用 24 网格线性图标（icons.ts 单一真源）。
      此前顶栏是字符/emoji（‹ ☰ 📝 ✦ ⚙ 🔍 ⋯）、设置面板是 SVG 线性图标，
@@ -21024,6 +21548,185 @@ import { getLogger } from "../core/logger.ts";
     padding: 0 !important;
     min-height: 0 !important;
   }
+
+  /* ================================================================
+   * 2026-12-12 · 批注卡内的「思源正文排版比」
+   * ----------------------------------------------------------------
+   * Protyle 的块级样式是按「整页文档、16px、宽栏」调的：h1 1.75em、列表缩进 24px、
+   * 代码块 8px 留白。原样搬进 380px 卡片会「标题比卡片还宽、缩进吃掉半行、
+   * 代码块把行高撑开」—— 用户说的「挤成一团」一半来自结构（标题被塞进列表项），
+   * 另一半就来自这套比例。
+   * 这里按 13.5px 重新给一份**相对比例**（全用 em，以后改字号不用重调）：
+   *   标题 1.5 / 1.28 / 1.14 / 1；上下 10px / 3px
+   *   列表悬挂缩进 1.4em、项距 2px、嵌套再缩 1.4em
+   *   引用 2px 竖线 + 8px 内缩；代码块 90% 字号 + 5% 底；表格 3px/6px
+   * ⚠️ 必须 !important：Protyle 的样式表后注入，且 wysiwyg 被内联钉了 font-size:inherit。
+   * ⚠️ 列表项里的 `.p` 是孙级，上面「只打直接子级」的归零规则命中不到，这里补一条。
+   * ================================================================ */
+  .reader-note-protyle :global(.protyle-wysiwyg > [data-type="NodeHeading"]) {
+    padding: 0 !important;
+    margin: 10px 0 3px !important;
+    line-height: 1.35 !important;
+    font-weight: 650;
+  }
+  .reader-note-protyle :global(.protyle-wysiwyg > [data-type="NodeHeading"]:first-child) {
+    margin-top: 0 !important;
+  }
+  .reader-note-protyle :global(.protyle-wysiwyg [data-type="NodeHeading"][data-subtype="h1"]) { font-size: 1.5em !important; }
+  .reader-note-protyle :global(.protyle-wysiwyg [data-type="NodeHeading"][data-subtype="h2"]) { font-size: 1.28em !important; }
+  .reader-note-protyle :global(.protyle-wysiwyg [data-type="NodeHeading"][data-subtype="h3"]) { font-size: 1.14em !important; }
+  .reader-note-protyle :global(.protyle-wysiwyg [data-type="NodeHeading"][data-subtype="h4"]),
+  .reader-note-protyle :global(.protyle-wysiwyg [data-type="NodeHeading"][data-subtype="h5"]),
+  .reader-note-protyle :global(.protyle-wysiwyg [data-type="NodeHeading"][data-subtype="h6"]) { font-size: 1em !important; }
+
+  /* 历史脏数据里可能还留着「标题在列表项内」：压成与正文同号，至少不再撑爆卡片 */
+  .reader-note-protyle :global(.protyle-wysiwyg .li > [data-type="NodeHeading"]) {
+    font-size: 1em !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    line-height: inherit !important;
+  }
+  /* 同一个兜底再按 class 兜一次：base.css 的 `.protyle-wysiwyg .h3 { font-size:1.25em }`
+     权重比「属性选择器 + 无类」高，只靠上面那条在部分版本会被盖回去。 */
+  .reader-note-protyle :global(.protyle-wysiwyg .li > .h1),
+  .reader-note-protyle :global(.protyle-wysiwyg .li > .h2),
+  .reader-note-protyle :global(.protyle-wysiwyg .li > .h3),
+  .reader-note-protyle :global(.protyle-wysiwyg .li > .h4),
+  .reader-note-protyle :global(.protyle-wysiwyg .li > .h5),
+  .reader-note-protyle :global(.protyle-wysiwyg .li > .h6) {
+    font-size: 1em !important;
+    line-height: inherit !important;
+  }
+
+  .reader-note-protyle :global(.protyle-wysiwyg .list) {
+    padding: 0 !important;
+    margin: 3px 0 0 !important;
+  }
+  .reader-note-protyle :global(.protyle-wysiwyg .list .li) {
+    /* 必须照思源的模型来：`.li` 是 flex 列，标记 `.protyle-action` 绝对定位在左侧，
+       内容靠 `> [data-node-id]` 的 margin-left 让位。base.css 原值是 34px，
+       在 380px 卡片里吃掉近一行，压到 1.6em（约 21.6px）刚好放下「12.」这种两位编号。
+       ⚠️ 别改成 grid —— 嵌套 list 是 `.li` 的同级兄弟，grid 会把它排到别的格子里。 */
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    padding: 0 !important;
+    margin: 0 !important;
+    min-height: 0 !important;
+    line-height: 1.6 !important;
+  }
+  .reader-note-protyle :global(.protyle-wysiwyg .list .li + .li) { margin-top: 2px !important; }
+  .reader-note-protyle :global(.protyle-wysiwyg .list .li > .protyle-action) {
+    position: absolute;
+    left: 0;
+    top: 0;
+    box-sizing: border-box;
+    /* 1.74em 而不是 1.6em：这个元素自己带 `font-size:0.92em`，em 先按 12.42px 折算，
+       要得到与正文同宽（21.6px）的标记列，得把补偿算进来（1.6 ÷ 0.92 ≈ 1.74）。 */
+    width: 1.74em !important;
+    height: 1.74em !important;
+    line-height: 1.74em !important;
+    padding: 0 !important;
+    font-size: 0.92em !important;
+    color: color-mix(in srgb, var(--rwd-pop-fg) 50%, transparent);
+    text-align: right;
+    justify-content: flex-end;
+  }
+  .reader-note-protyle :global(.protyle-wysiwyg .list .li > .protyle-action svg) {
+    width: 12px;
+    height: 12px;
+  }
+  /* 无序列表的圆点自己画：思源的 `<svg><use href="#iconDot">` 依赖宿主 sprite，
+     批注卡里一旦取不到就是「列表没有点」（L1 实测过）。用 CSS 圆点既稳又跟文字同色。 */
+  .reader-note-protyle :global(.protyle-wysiwyg .list[data-subtype="u"] .li > .protyle-action) {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding-right: 3px !important;
+  }
+  .reader-note-protyle :global(.protyle-wysiwyg .list[data-subtype="u"] .li > .protyle-action)::before {
+    content: "";
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .reader-note-protyle :global(.protyle-wysiwyg .list[data-subtype="u"] .li > .protyle-action svg) {
+    display: none;
+  }
+  /* 内容让位：`.p` / 嵌套 `.list` / 任何块。不要只写 `[data-node-id]` ——
+     历史脏数据与清洗过的 DOM 未必还带这个属性（demo 就被它咬过一次）。
+     1.9em 而标记列 1.74em：留约 4px 间隙，编号不会贴着正文。 */
+  .reader-note-protyle :global(.protyle-wysiwyg .list .li > .p),
+  .reader-note-protyle :global(.protyle-wysiwyg .list .li > .list),
+  .reader-note-protyle :global(.protyle-wysiwyg .list .li > [data-node-id]) {
+    margin-left: 1.9em !important;
+    min-width: 0;
+  }
+  .reader-note-protyle :global(.protyle-wysiwyg .list .li > .p) {
+    padding: 0 !important;
+    margin-top: 0 !important;
+    margin-bottom: 0 !important;
+    min-height: 0 !important;
+    line-height: inherit !important;
+  }
+  .reader-note-protyle :global(.protyle-wysiwyg .list .list) {
+    margin-top: 2px !important;
+    padding: 0 !important;
+  }
+
+  .reader-note-protyle :global(.protyle-wysiwyg [data-type="NodeBlockquote"]) {
+    padding: 0 0 0 8px !important;
+    margin: 4px 0 0 !important;
+    border-left: 2px solid color-mix(in srgb, var(--rwd-pop-fg) 22%, transparent) !important;
+    color: color-mix(in srgb, var(--rwd-pop-fg) 78%, transparent);
+  }
+  .reader-note-protyle :global(.protyle-wysiwyg [data-type="NodeBlockquote"] .p) {
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  .reader-note-protyle :global(.protyle-wysiwyg [data-type="NodeCodeBlock"]) {
+    padding: 6px 8px !important;
+    margin: 4px 0 0 !important;
+    border-radius: 6px !important;
+    background: color-mix(in srgb, var(--rwd-pop-fg) 5%, transparent) !important;
+    font-size: 0.9em !important;
+    overflow-x: auto;
+  }
+  .reader-note-protyle :global(.protyle-wysiwyg [data-type="NodeCodeBlock"] .hljs) {
+    padding: 0 !important;
+    background: transparent !important;
+  }
+
+  .reader-note-protyle :global(.protyle-wysiwyg table) {
+    border-collapse: collapse;
+    font-size: 0.95em;
+    margin: 4px 0 0;
+  }
+  .reader-note-protyle :global(.protyle-wysiwyg table th),
+  .reader-note-protyle :global(.protyle-wysiwyg table td) {
+    border: 1px solid color-mix(in srgb, var(--rwd-pop-fg) 14%, transparent);
+    padding: 3px 6px;
+    line-height: 1.5;
+  }
+
+  .reader-note-protyle :global(.protyle-wysiwyg .hr) { margin: 8px 0 !important; }
+  .reader-note-protyle :global(.protyle-wysiwyg strong),
+  .reader-note-protyle :global(.protyle-wysiwyg [data-type="strong"]) { font-weight: 650; }
+
+  /* 速览态：隐藏块级操作件。
+     代码块自带「语言 / 复制 / 菜单」三个按钮，表格带行列把手与左上选择器 ——
+     它们是「要改它」时才需要的入口，只读预览里露出来就是噪音（还会把行高撑开）。
+     编辑态一律保留：`.note-editing` 只在 noteEditor 非 viewer 时挂上。 */
+  .reader-note-editor:not(.note-editing) .reader-note-protyle :global(.protyle-icons),
+  .reader-note-editor:not(.note-editing) .reader-note-protyle :global([data-type="NodeCodeBlock"] > .protyle-action),
+  .reader-note-editor:not(.note-editing) .reader-note-protyle :global([data-type="NodeTable"] .protyle-action__table),
+  .reader-note-editor:not(.note-editing) .reader-note-protyle :global([data-type="NodeTable"] .table__resize),
+  .reader-note-editor:not(.note-editing) .reader-note-protyle :global([data-type="NodeTable"] .table__select) {
+    display: none !important;
+  }
+
 
   /* ================================================================
    * 2026-12-06 · 手机批注面板（蒙版 + 底部 Sheet）
@@ -22947,6 +23650,94 @@ import { getLogger } from "../core/logger.ts";
   .reader-annot-note :global(pre) { margin: 0; overflow: hidden; }
   .reader-annot-note :global(img) { max-width: 100%; height: auto; }
 
+  .reader-goto {
+    top: max(64px, 12vh);
+    left: 50%;
+    transform: translateX(-50%);
+    width: min(460px, calc(100% - 16px));
+    max-height: 70vh;
+    max-height: 70dvh;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow: hidden;
+    z-index: 4;
+  }
+  .reader-goto-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 8px;
+  }
+  .reader-goto-input-row {
+    display: flex;
+    gap: 6px;
+  }
+  .reader-goto-input {
+    min-height: 32px;
+    font-size: 14px;
+  }
+  .reader-goto-submit {
+    flex: none;
+    padding: 0 12px;
+    color: var(--b3-theme-primary, #378add);
+  }
+  .reader-goto-hint,
+  .reader-goto-empty {
+    color: var(--b3-theme-on-surface-light, #888);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .reader-goto-results {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-top: 1px solid var(--b3-border-color, rgba(0, 0, 0, 0.08));
+    padding-top: 4px;
+  }
+  .reader-goto-result {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    border: none;
+    border-radius: 6px;
+    padding: 8px;
+    background: transparent;
+    color: var(--b3-theme-on-background, #333);
+    text-align: left;
+    cursor: pointer;
+  }
+  .reader-goto-result:hover,
+  .reader-goto-result.active {
+    background: var(--b3-list-hover, rgba(0, 0, 0, 0.06));
+  }
+  .reader-goto-result.active {
+    color: var(--b3-theme-primary, #378add);
+  }
+  .reader-goto-result span {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .reader-goto-result small {
+    flex: none;
+    color: var(--b3-theme-on-surface-light, #888);
+  }
+  .reader-view.re-phone .reader-history-btn,
+  .reader-view.re-large-phone .reader-history-btn {
+    display: none;
+  }
+  .reader-view.re-phone .reader-goto,
+  .reader-view.re-large-phone .reader-goto {
+    top: max(56px, 8dvh);
+    max-height: calc(100dvh - 96px - var(--re-kb, 0px));
+  }
+
   .reader-search {
     /* 2026-10-23 修复：搜索面板原本硬编码在左下角（bottom/left），
        但 2026-10-08 顶栏浮层化把 🔍 按钮移到了顶栏右上角，导致
@@ -24582,7 +25373,37 @@ import { getLogger } from "../core/logger.ts";
     display: flex;
     align-items: center;
     padding: 0 4px;
-    position: relative; /* 章节刻度定位基准 */
+    position: relative; /* 章节刻度与拖动预览定位基准 */
+  }
+  .reader-progress-preview {
+    position: absolute;
+    bottom: 24px;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: min(340px, 72vw);
+    padding: 7px 10px;
+    border: 1px solid color-mix(in srgb, var(--b3-theme-on-background, #1f2329) 14%, transparent);
+    border-radius: 8px;
+    background: var(--b3-theme-background, #fff);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+    color: var(--b3-theme-on-background, #333);
+    font-size: 12px;
+    line-height: 1.35;
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .reader-progress-preview span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .reader-progress-preview b {
+    flex: none;
+    color: var(--b3-theme-primary, #378add);
+    font-weight: 500;
   }
   /* 章节起始刻度（Foliate 风格）：位置由 JS 按 section 体积累加算出 */
   .reader-chapter-tick {

@@ -30,6 +30,22 @@
  */
 export type BookRefKind = "asset" | "http" | "path" | "local";
 
+/**
+ * 运行时判定「这是当前版本认识的 kind 吗」。
+ *
+ * 🔴 存在的理由（2026-12-12 事故）：书架索引的持久化校验器
+ * （library-types.ts `isValidBookMeta`）曾经**自己手抄一份 kind 白名单**，
+ * 而 12-01 新增的 `local` 没同步进去 ⇒ 链接导入的书下次加载被判成坏条、
+ * 被隔离并随即被 `save()` 覆盖掉（主索引与 .bak 一起没），表现就是
+ * 「链接导入用了几天就找不到这本书」。
+ *
+ * 所以：kind 的**唯一事实源**是这个联合类型 + 这个守卫，校验器只能调它，
+ * 不许再写字面量数组。
+ */
+export function isBookRefKind(v: unknown): v is BookRefKind {
+  return v === "asset" || v === "http" || v === "path" || v === "local";
+}
+
 export interface BookRef {
   kind: BookRefKind;
   /**

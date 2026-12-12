@@ -248,10 +248,22 @@ export function isValidBookMeta(x: unknown): x is BookMeta {
   if (typeof m.format !== "string") return false;
   if (typeof m.path !== "string") return false;
   // 引用式书源：path 为空串、src 必须形状合法（老数据无 src，此路不进）
+  //
+  // 🔴 2026-12-12 事故：这里原先手抄了 `kind !== "asset" && !== "http" && !== "path"`
+  // 的白名单，而 12-01 新增的 `local`（本机路径 = 「链接导入」）没同步进来。
+  // 后果不是「打不开」而是**整条记录被删**：加载时判成坏条 → 隔离 →
+  // bookshelf-store.load() 看到 quarantined 就 save() 写回清洗后的数组，
+  // 主索引与 .bak 一起被覆盖 ⇒ 用户过几天发现「链接导入的书找不到了」。
+  //
+  // 现在的口径：
+  //  · 认识的 kind 一律放行（唯一事实源 = book-ref.ts 的 isBookRefKind）；
+  //  · **不认识的 kind 也放行** —— 未来版本写进来的新书源，老版本应该
+  //    「打不开但留着」，绝不该把用户的记录删掉。打不开的自然后果是
+  //    `loadRefBlob` 返回 null → 书架显示「文件丢失」并给重新导入入口。
   if (m.src !== undefined) {
     const s = m.src as Record<string, unknown> | null;
     if (!s || typeof s !== "object") return false;
-    if (s.kind !== "asset" && s.kind !== "http" && s.kind !== "path") return false;
+    if (typeof s.kind !== "string" || !s.kind) return false;
     if (typeof s.uri !== "string" || !s.uri) return false;
   } else if (!m.path) {
     return false; // 既没有副本也没有引用 ⇒ 这条记录没法打开，隔离掉

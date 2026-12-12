@@ -1,5 +1,6 @@
 import { logSwallow } from "../core/safe.ts";
-import { loadLibraryIndex, saveLibraryIndex, INDEX_KEY, GROUPS_KEY } from "./library/library-persist.ts";
+import { getLogger } from "../core/logger.ts";
+import { loadLibraryIndex, saveLibraryIndex, INDEX_KEY, GROUPS_KEY, QUARANTINE_KEY } from "./library/library-persist.ts";
 import { isValidBookMeta, isValidBookGroup } from "./library/library-types.ts";
 /**
  * 阅读器 - 书架存储
@@ -178,6 +179,14 @@ export class BookshelfStore {
     const groups = await loadLibraryIndex<BookGroup>(this.plugin, GROUPS_KEY, isValidBookGroup);
     this._groups = groups.data;
     this.loaded = true;
+    // 被隔离的条目先落一份「回收站」文件，再走自愈写回。
+    //
+    // 🔴 2026-12-12 事故的第二道防线：旧口径是「隔离 → 立刻 save()」，
+    // 而 save() 会用清洗后的数组**同时覆盖主索引与 .bak** —— 一旦校验器
+    // 本身判错（当天就是 kind 白名单漏了 local），用户的书记录会当场消失，
+    // 且没有任何地方留痕。现在先原样导出到 hiword-bookshelf-quarantine.json
+    // （含时间戳，最多留 200 条），事后能人工捞回或写脚本修复。
+    if (idx.quarantined.length) await this.preserveQuarantined(idx.quarantined);
     // 恢复场景自愈：主索引/分组损坏或含坏条 → 把清洗后的数据写回，避免下次再走恢复路径
     if (
       idx.primaryFailed || idx.quarantined.length > 0 ||
@@ -378,6 +387,21 @@ export class BookshelfStore {
     return files.has(path.slice(slash + 1));
   }
 
+  /**
+   * 这本书的**书源**还能不能读到：true 在 / false 确认不在 / null 判断不了。
+   *
+   * 与 `fileExists(meta.path)` 的区别：引用式书源（src）的 `path` 是空串，
+   * 拿 path 去判会恒为 false，从而把「好好的一本书」当成丢失。
+   */
+  private async bookSourceAlive(meta: BookMeta): Promise<boolean | null> {
+    if (meta.src) {
+      // 本机路径能同步判定（fs.existsSync 很便宜）；网络书源不去猜，算「活着」
+      if (meta.src.kind === "local") return localRefExists(meta.src.uri);
+      return true;
+    }
+    return this.fileExists(meta.path);
+  }
+
   /** 重新探测所有书籍文件是否在位（书架加载后调用一次） */
   async refreshMissing(): Promise<void> {
     if (typeof document === "undefined") return;
@@ -414,6 +438,34 @@ export class BookshelfStore {
 
   private async save(): Promise<void> {
     await saveLibraryIndex<BookMeta>(this.plugin, INDEX_KEY, this.books);
+  }
+
+  /**
+   * 把被校验器隔离的条目原样留档（`hiword-bookshelf-quarantine.json`）。
+   *
+   * 只做抢救，不进 `this.books`：格式确实坏掉的条目不该出现在书架上，
+   * 但**也不该被静默抹掉** —— 2026-12-12 那次是校验器判错，用户的书
+   * 连同一部分进度被连带删除。留档后至少还有一份原始 JSON 可人工恢复。
+   *
+   * 形状：`{ v:1, runs:[{ at, count, items }] }`，最多保留最近 200 条，
+   * 任何一步失败都只记日志，绝不影响书架加载。
+   */
+  private async preserveQuarantined(bad: unknown[]): Promise<void> {
+    try {
+      const prev = await this.plugin.loadData?.(QUARANTINE_KEY);
+      const runs: unknown[] = Array.isArray((prev as any)?.runs) ? (prev as any).runs : [];
+      runs.push({ at: Date.now(), count: bad.length, items: bad });
+      // 只留最近 200 条：留档是为了抢救，不该自己长成第二个大文件
+      const flat = runs.flatMap((r: any) => (Array.isArray(r?.items) ? r.items : []));
+      const kept = flat.slice(-200);
+      const body = { v: 1, runs: [{ at: Date.now(), count: kept.length, items: kept }] };
+      await this.plugin.saveData?.(QUARANTINE_KEY, body);
+      getLogger().warn(`[library] ${bad.length} 条书架记录未能通过校验，已留档到 ${QUARANTINE_KEY}`, {
+        operation: "书库恢复",
+      });
+    } catch (e) {
+      logSwallow(e, "bookshelf-store.ts · preserveQuarantined", "warn");
+    }
   }
 
   /**
@@ -609,7 +661,7 @@ export class BookshelfStore {
     const dup = this.books.find(
       (b) => b.title.toLowerCase() === nameBase.toLowerCase() && b.size === file.size
     );
-    if (dup && (await this.fileExists(dup.path)) !== false) return null;
+    if (dup && (await this.bookSourceAlive(dup)) !== false) return null;
 
     // 先提取元数据（EPUB/PDF），以便用「内容指纹」生成稳定 bookId
     let title: string | undefined;
@@ -643,8 +695,10 @@ export class BookshelfStore {
       format: ext === "markdown" ? "md" : ext,
     });
     // 指纹级去重：文件还在就跳过；文件已确认丢失则复用原书目（进度/批注自动接回）
+    // ⚠️ 必须用 bookSourceAlive 而不是 fileExists(path)：引用式书源的 path 是空串，
+    //    用 path 判会恒 false ⇒ 明明书源好用，复制导入却把书重存了一份副本并清掉指针。
     const existing = this.books.find((b) => b.id === id);
-    if (existing && (await this.fileExists(existing.path)) !== false) return null;
+    if (existing && (await this.bookSourceAlive(existing)) !== false) return null;
     const restore = existing ?? dup ?? null;
     // 恢复时沿用原书目 id 命名文件：dup 命中的旧 id 未必等于本次指纹 id
     const fileId = restore?.id ?? id;
@@ -793,8 +847,22 @@ export class BookshelfStore {
       size,
       format: ext === "markdown" ? "md" : ext,
     });
-    // 与已有书库副本同一个实体书 ⇒ 视为重复（宁可让用户用副本，也不建两份进度）
-    if (this.books.some((b) => b.id === id)) return null;
+    // 与已有记录同一实体书（内容指纹一致）——分两种处理：
+    //  · 文件还读得到 → 真重复，返回 null（宁可让用户用已有的，也不建两份进度）
+    //  · 文件读不到   → 当作「重新定位」：只换书源指针，进度 / 书签 / 批注绑定全保留
+    //    （2026-12-12：链接导入的书若原文件被移走，此前这里直接 return null，
+    //      用户反复重选原文件都没反应，只能删书重建、进度全丢）
+    const sameId = this.books.find((b) => b.id === id);
+    if (sameId) {
+      if ((await this.bookSourceAlive(sameId)) !== false) return null;
+      sameId.src = { kind: ref.kind, uri: ref.uri };
+      sameId.path = "";
+      this.setMissing(id, false);
+      this.dirCache.clear();
+      await this.save();
+      this._store.set([...this.books]);
+      return sameId;
+    }
 
     const dir = BOOKS_DIR(this.plugin.name);
     let cover: string | undefined;

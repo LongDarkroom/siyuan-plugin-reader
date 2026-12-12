@@ -21,6 +21,13 @@ import { getLogger } from "../../core/logger.ts";
 export const INDEX_KEY = "hiword-bookshelf.json";
 /** 用户分组索引键（独立文件：书架索引保持纯数组） */
 export const GROUPS_KEY = "hiword-bookshelf-groups.json";
+/**
+ * 被隔离条目的留档键（2026-12-12）。
+ *
+ * 校验器说某条记录不合格 ⇒ 它不进书架，但也绝不原地删掉：先原样写进这里。
+ * 有了这个文件，「校验器判错」的代价从「用户的书消失」降级成「一份可人工恢复的 JSON」。
+ */
+export const QUARANTINE_KEY = "hiword-bookshelf-quarantine.json";
 
 /** 主索引键 → .bak 镜像键（hiword-bookshelf.json → hiword-bookshelf.bak.json） */
 export function backupKeyOf(key: string): string {
