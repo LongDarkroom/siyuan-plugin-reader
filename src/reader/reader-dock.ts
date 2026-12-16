@@ -130,6 +130,10 @@ export class ReaderDockController {
         onAutoBind: (bookId: string, done: (ok: boolean) => void) => {
           void this.autoBindBook(bookId, done);
         },
+        // 2026-12-16：打开「笔记卡片」页签（跨书汇总划线与笔记）
+        onOpenNotes: () => {
+          this.plugin?.openNotesTab?.();
+        },
       },
     });
   }

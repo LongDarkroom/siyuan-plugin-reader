@@ -30,6 +30,8 @@
     disabled?: boolean;
     /** 当前选中标记(右侧打勾) */
     active?: boolean;
+    /** 右侧轻量角标（如新功能「新」；2026-12-16 笔记卡片引导） */
+    badge?: string;
   };
 </script>
 
@@ -228,6 +230,9 @@
       >
         <span class="shelf-menu-icon reword-shelf-ico">{@html item.icon || ""}</span>
         <span class="shelf-menu-label">{item.label || ""}</span>
+        {#if item.badge}
+          <span class="shelf-menu-badge">{item.badge}</span>
+        {/if}
         {#if item.active}
           <span class="shelf-menu-check reword-shelf-ico reword-shelf-ico--xs">{@html SEL_ICONS.confirm}</span>
         {/if}
@@ -399,6 +404,22 @@
     flex: 1;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  /* 2026-12-16：新功能角标（手机 ⋯ 菜单里的「笔记卡片」提醒用） */
+  .shelf-menu-badge {
+    flex: none;
+    margin-left: auto;
+    height: 16px;
+    padding: 0 5px;
+    display: inline-flex;
+    align-items: center;
+    border-radius: 8px;
+    background: var(--b3-theme-primary, #5557d0);
+    color: var(--b3-theme-on-primary, #fff);
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: 0.2px;
   }
   /* 箭头与勾统一贴右缘：margin-left:auto 比定宽 margin 稳，
      label 长短变化时右侧指示块的位置不会跟着漂。 */

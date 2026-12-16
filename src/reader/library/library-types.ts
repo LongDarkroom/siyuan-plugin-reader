@@ -34,6 +34,17 @@ export interface ReadingProgress {
    *   全量落盘会让 progress 体积膨胀到影响 `save()` 写盘速度。
    */
   visitedHrefs?: string[];
+  /**
+   * 视口第一段文字的指纹（2026-12-12 新增，≤28 字，只存不带样式）。
+   *
+   * 为什么 position 已经存了 cfi/fraction 还要它：
+   *   「页」是**视口产物** —— 窗口宽、栏数、字号、行高、边距任一变化都会重新分页，
+   *   同一 fraction 落到别的字上；cfi 抗版式变化但只到元素级，元素跨页时只能回到
+   *   元素起点。指纹是内容坐标 + 页内偏移，恢复时拿它核对、不一致就按它纠偏。
+   *
+   * 老数据没有这个字段 ⇒ 走原来的 cfi/fraction 恢复，行为不变。
+   */
+  anchorText?: string;
 }
 
 /** PDF 缩放状态（per-file 持久化） */

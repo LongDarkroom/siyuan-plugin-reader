@@ -41,6 +41,13 @@
   // 2026-11-19：顶栏 ⋯ 溢出菜单用的三圆点不在 Tabler 图标库里（`dots` 不存在，
   // gen-sel-icons.mjs 里已注明），只能取 ReaderView 那张手绘表里的 `more`。
   import { ICONS } from "./icons.ts";
+  // 2026-12-16：笔记卡片新功能引导（首次气泡 + 入口「新」角标），cookie 持久化在 notes-announce.ts
+  import {
+    shouldShowNotesAnnounce,
+    shouldShowNotesBadge,
+    markNotesAnnounceSeen,
+    markNotesOpened,
+  } from "./notes-announce.ts";
 
   export let store: BookshelfStore;
   export let onOpen: (bookId: string) => void;
@@ -72,6 +79,76 @@
    * `done(ok)` 在流程结束后回调（宿主据此可刷新/提示）。
    */
   export let onAutoBind: ((bookId: string, done: (ok: boolean) => void) => void) | null = null;
+  /** 打开「笔记卡片」跨书汇总页签（2026-12-16）。同样由宿主注入。 */
+  export let onOpenNotes: (() => void) | null = null;
+
+  /* ============ 笔记卡片新功能引导（2026-12-16） ============
+   * 三件事一起做：首次出现的锚定气泡 + 入口「新」角标 + 保存笔记 Toast 的入口（ReaderView 侧）。
+   * 这里只负责书架侧：气泡定位挂 root，避免手机档 header overflow-x 把气泡裁掉。
+   * 已读状态写 cookie（notes-announce.ts），桌面端随机端口下 localStorage 每次都空。 */
+  let notesAnnounce = false;
+  let notesBadge = false;
+  let notesAnnounceEl: HTMLDivElement | null = null;
+  let notesEntryEl: HTMLButtonElement | null = null;
+  let notesMoreEl: HTMLButtonElement | null = null;
+  let shelfRootEl: HTMLDivElement | null = null;
+  let shelfHeaderEl: HTMLDivElement | null = null;
+  let notesAnnounceLeft = 0;
+  let notesAnnounceTop = 0;
+  let notesArrowLeft = 0;
+
+  /** 气泡锚定「笔记卡片」按钮；手机档该按钮收进 ⋯ 菜单，则改为锚定 ⋯ 按钮 */
+  function placeNotesAnnounce(): void {
+    if (!shelfRootEl || !shelfHeaderEl) return;
+    const target = notesEntryEl && notesEntryEl.offsetParent !== null ? notesEntryEl : notesMoreEl;
+    if (!target) return;
+    const rr = shelfRootEl.getBoundingClientRect();
+    const hr = shelfHeaderEl.getBoundingClientRect();
+    const br = target.getBoundingClientRect();
+    const rootW = shelfRootEl.clientWidth || rr.width;
+    // 首次渲染前 notesAnnounceEl 还不存在：用与 CSS 同口径的宽度（min(352px, 100% - 24px)）先算好位置，
+    // 避免气泡先在左上角 (0,0) 闪一帧再跳过去
+    const w = notesAnnounceEl?.offsetWidth || Math.min(352, rootW - 24);
+    const center = br.left - rr.left + br.width / 2;
+    const left = Math.max(12, Math.min(center - 112, Math.max(12, rootW - w - 12)));
+    notesAnnounceLeft = Math.round(left);
+    notesAnnounceTop = Math.round(hr.bottom - rr.top + 10);
+    notesArrowLeft = Math.round(Math.max(16, Math.min(center - left - 6, w - 28)));
+  }
+
+  function onNotesAnnounceResize(): void {
+    if (notesAnnounce) placeNotesAnnounce();
+  }
+
+  function showNotesAnnounceIfNeeded(): void {
+    if (!shouldShowNotesAnnounce()) return;
+    // 先按预估宽度把位置算好，再挂出气泡（首帧即在正确锚点）
+    placeNotesAnnounce();
+    notesAnnounce = true;
+    // 渲染后再用真实尺寸校准一次；96ms 兜底（字体/脚本加载完可能挤动顶栏）
+    void tick().then(() => {
+      requestAnimationFrame(placeNotesAnnounce);
+      setTimeout(placeNotesAnnounce, 96);
+    });
+  }
+
+  /** 「稍后」/ ✕ / Esc：本版本不再提示，角标继续保留到用户真正打开笔记卡片 */
+  function dismissNotesAnnounce(): void {
+    notesAnnounce = false;
+    markNotesAnnounceSeen();
+  }
+
+  /** 打开笔记卡片（入口按钮 / 气泡主按钮 / ⋯ 菜单）：气泡与角标一并收起 */
+  function openNotesFromShelf(): void {
+    notesAnnounce = false;
+    notesBadge = false;
+    markNotesOpened();
+    try {
+      onOpenNotes?.();
+    } catch (e) {
+      console.warn("[REword] 打开笔记卡片失败:", e);
+    }
+  }
 
   let books: BookMeta[] = [];
   let missingIds = new Set<string>();
@@ -112,6 +189,12 @@
       x: r ? r.right - 8 : e.clientX,
       y: r ? r.bottom + 6 : e.clientY,
       items: [
+        {
+          label: t("笔记卡片"),
+          icon: SEL_ICONS.annotate,
+          badge: notesBadge ? t("新") : undefined,
+          onClick: () => openNotesFromShelf(),
+        },
         { label: t("阅读统计"), icon: SEL_ICONS.stats, onClick: () => (showStats = true) },
         { label: t("在线书源（OPDS）"), icon: SEL_ICONS.globe, onClick: () => (showOpds = true) },
         { label: t("同步"), icon: SEL_ICONS.cloudShelf, onClick: () => (showCloud = true) },
@@ -1632,6 +1715,10 @@
     });
     // [2026-08-29] P2 抛光:全局 Esc 关闭任意弹窗/菜单(N1)
     window.addEventListener("keydown", onGlobalKeydown);
+    // 2026-12-16：笔记卡片新功能引导（气泡 / 角标），首次进入书架时展示
+    notesBadge = shouldShowNotesBadge();
+    showNotesAnnounceIfNeeded();
+    window.addEventListener("resize", onNotesAnnounceResize);
     // 2026-10-10：注册 ? 提示面板 toggle 到顶层。
     // 与 ReaderView 互斥：两个视图都活着时，**最后调 bindGlobalShortcutHint 的获胜**。
     // 销毁时调 disposeHintBind 把控制权交还给另一个视图。
@@ -1641,6 +1728,7 @@
   });
 
   onDestroy(() => {
+    window.removeEventListener("resize", onNotesAnnounceResize);
     try {
       unsubStore?.();
     } catch {
@@ -1673,6 +1761,11 @@
   function onGlobalKeydown(e: KeyboardEvent) {
     if (e.key !== "Escape") return;
     if (e.defaultPrevented) return; // 让上下文菜单组件自己处理
+    if (notesAnnounce) {
+      dismissNotesAnnounce();
+      e.preventDefault();
+      return;
+    }
     if (ctxMenu) {
       ctxMenu = null;
       e.preventDefault();
@@ -1752,6 +1845,7 @@
 
 <div
   class="bookshelf-view"
+  bind:this={shelfRootEl}
   class:dragging
   class:no-anim={!animReady}
   class:re-phone={$viewport.breakpoint === "phone"}
@@ -1765,7 +1859,7 @@
   on:keydown={onListKeydown}
   on:drop={onDrop}
 >
-  <div class="bookshelf-header">
+  <div class="bookshelf-header" bind:this={shelfHeaderEl}>
     <!-- 2026-11-22 移动端浮层的唯一「回到思源」入口。思阅的做法是阅读器
          工具栏末尾放 ✕（handleClose → reader:mobile-close）；我们这里书架
          本身就是最外层，所以 ✕ 放在顶栏第一颗，任何断点都不会被横滑藏掉。 -->
@@ -1805,6 +1899,14 @@
     <!-- 2026-11-19 P1-8：手机档这 4 个入口收进 ⋯ 溢出菜单。
          此前靠 header 横向滚动兜底 —— 没有滚动提示，右侧按钮在用户眼里「不存在」。 -->
     <button
+      class="shelf-icon-btn shelf-hdr-wide shelf-notes-entry"
+      class:shelf-notes-entry--hint={notesAnnounce}
+      bind:this={notesEntryEl}
+      title={t("笔记卡片")}
+      aria-label={t("笔记卡片")}
+      on:click={openNotesFromShelf}
+    ><span class="reword-shelf-ico reword-shelf-ico--btn">{@html SEL_ICONS.annotate}</span>{#if notesBadge}<span class="shelf-new-badge" aria-hidden="true">{t("新")}</span>{/if}</button>
+    <button
       class="shelf-icon-btn shelf-hdr-wide"
       title={t("阅读统计")}
       on:click={() => (showStats = true)}
@@ -1826,10 +1928,11 @@
     ><span class="reword-shelf-ico reword-shelf-ico--btn">{@html SEL_ICONS.graph}</span></button>
     <button
       class="shelf-icon-btn shelf-hdr-more"
+      bind:this={notesMoreEl}
       title={t("更多")}
       aria-haspopup="menu"
       on:click={openHeaderOverflow}
-    ><span class="reword-shelf-ico reword-shelf-ico--btn"><svg viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.more}</svg></span></button>
+    ><span class="reword-shelf-ico reword-shelf-ico--btn"><svg viewBox="0 0 24 24" aria-hidden="true">{@html ICONS.more}</svg></span>{#if notesBadge && isPhoneBp}<span class="shelf-new-badge shelf-new-badge--more" aria-hidden="true">{t("新")}</span>{/if}</button>
     <button
       class="bookshelf-import-btn"
       disabled={importing}
@@ -1847,6 +1950,52 @@
       on:change={onFileChosen}
     />
   </div>
+
+  <!-- 2026-12-16：笔记卡片新功能引导气泡（首次升级进入书架出现一次） -->
+  {#if notesAnnounce}
+    <div
+      class="notes-announce"
+      bind:this={notesAnnounceEl}
+      style="top:{notesAnnounceTop}px;left:{notesAnnounceLeft}px"
+      role="dialog"
+      aria-labelledby="shelfNotesAnnounceTitle"
+    >
+      <div class="na-arrow" style="left:{notesArrowLeft}px" aria-hidden="true"></div>
+      <div class="na-head">
+        <span class="na-pill">
+          <span class="reword-shelf-ico reword-shelf-ico--xs na-pill-ico" aria-hidden="true">{@html SEL_ICONS.ai}</span>
+          {t("新功能")}
+        </span>
+        <button class="na-close" type="button" aria-label={t("关闭")} on:click={dismissNotesAnnounce}>
+          <span class="reword-shelf-ico reword-shelf-ico--xs na-close-ico" aria-hidden="true">{@html SEL_ICONS.cancel}</span>
+        </button>
+      </div>
+      <h2 id="shelfNotesAnnounceTitle">{t("笔记卡片")}</h2>
+      <p class="na-desc">{t("把每本书的划线和笔记汇总成卡片，跨书筛选、搜索、切换表格视图；点卡片直接跳回原文，默认左右分屏对照。")}</p>
+      <div class="na-visual" aria-hidden="true">
+        <div class="na-mini">
+          <div class="na-mini-top"><i class="na-mini-dot c2"></i><i class="na-mini-tag"></i></div>
+          <div class="na-mini-line w1"></div><div class="na-mini-line w2"></div>
+          <div class="na-mini-foot"><i></i><i></i><i></i></div>
+        </div>
+        <div class="na-mini mid">
+          <div class="na-mini-top"><i class="na-mini-dot"></i><i class="na-mini-tag"></i></div>
+          <div class="na-mini-line w1"></div><div class="na-mini-line" style="width:78%"></div>
+          <div class="na-mini-foot"><i></i><i></i><i></i></div>
+        </div>
+        <div class="na-mini">
+          <div class="na-mini-top"><i class="na-mini-dot c3"></i><i class="na-mini-tag"></i></div>
+          <div class="na-mini-line w1"></div><div class="na-mini-line w2"></div>
+          <div class="na-mini-foot"><i></i><i></i><i></i></div>
+        </div>
+      </div>
+      <div class="na-foot">
+        <button class="na-primary" type="button" on:click={openNotesFromShelf}>{t("打开笔记卡片")}</button>
+        <button class="na-ghost" type="button" on:click={dismissNotesAnnounce}>{t("稍后")}</button>
+        <span class="na-hint">{t("只提示一次")}</span>
+      </div>
+    </div>
+  {/if}
 
   <!-- [2026-08-29] P0 工具栏：搜索 + 排序 + 视图切换 -->
   <div class="shelf-toolbar">
@@ -3036,6 +3185,9 @@
 <style>
   .bookshelf-view {
     position: relative;
+    /* 自建层叠上下文：内部 z-index（抽屉 30 / 引导气泡 20 / 固定菜单 10000）只在本视图内排序，
+     * 不压过思源宿主动态递增的 #commonMenu（与 NotesBrowserView.isolation 同一处理）。 */
+    isolation: isolate;
     display: flex;
     flex-direction: column;
     height: 100%;
@@ -6220,4 +6372,284 @@
    *  toast 的深色底 `rgba(20,20,20,.95)` 一并删掉：P0 已把它改成 --b3-theme-surface，
    *  主题自己就是深的，再压一层是重复。
    * ================================================================ */
+
+  /* ================================================================
+   * 笔记卡片新功能引导（2026-12-16）—— 首次锚定气泡 + 入口「新」角标
+   * 颜色全部走宿主 --b3-theme-* 令牌，亮/暗主题自动跟随；
+   * 气泡挂 .bookshelf-view 根下（absolute，不用 fixed）：手机档 header 有
+   * overflow-x:auto，挂在 header 内会被裁掉。
+   * ================================================================ */
+  .shelf-notes-entry,
+  .shelf-hdr-more {
+    position: relative;
+  }
+  .shelf-notes-entry--hint {
+    background: var(--b3-theme-primary-lightest, rgba(90, 91, 213, 0.14));
+    color: var(--b3-theme-on-background, #333);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--b3-theme-primary, #5557d0) 32%, transparent);
+  }
+  .shelf-new-badge {
+    position: absolute;
+    top: -5px;
+    right: -7px;
+    min-width: 17px;
+    height: 15px;
+    padding: 0 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 8px;
+    border: 1.5px solid var(--b3-theme-background, #fff);
+    background: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--b3-theme-primary, #5557d0) 78%, #fff),
+      var(--b3-theme-primary, #5557d0)
+    );
+    color: var(--b3-theme-on-primary, #fff);
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: 0.2px;
+    box-shadow: 0 2px 5px -1px color-mix(in srgb, var(--b3-theme-primary, #5557d0) 45%, transparent);
+    transform-origin: center;
+    pointer-events: none;
+    box-sizing: border-box;
+    animation: shelf-new-badge-pop 0.42s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+    z-index: 1;
+  }
+  .shelf-new-badge--more {
+    top: -3px;
+    right: -5px;
+  }
+  .shelf-new-badge::after {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    border-radius: inherit;
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--b3-theme-primary, #5557d0) 42%, transparent);
+    animation: shelf-new-badge-pulse 2.4s ease-out 1.2s infinite;
+  }
+  @keyframes shelf-new-badge-pop {
+    0% { opacity: 0; transform: scale(0.3); }
+    60% { opacity: 1; transform: scale(1.14); }
+    100% { opacity: 1; transform: scale(1); }
+  }
+  @keyframes shelf-new-badge-pulse {
+    0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--b3-theme-primary, #5557d0) 42%, transparent); }
+    55%, 100% { box-shadow: 0 0 0 7px transparent; }
+  }
+
+  .notes-announce {
+    position: absolute;
+    z-index: 20;
+    width: min(352px, calc(100% - 24px));
+    box-sizing: border-box;
+    padding: 16px 16px 14px;
+    border-radius: 15px;
+    background: var(--b3-theme-background, #fff);
+    border: 1px solid color-mix(in srgb, var(--b3-theme-on-background, #333) 10%, transparent);
+    color: var(--b3-theme-on-background, #1d2130);
+    box-shadow:
+      0 0 0 0.5px rgba(0, 0, 0, 0.04),
+      0 4px 14px rgba(22, 28, 52, 0.08),
+      0 18px 44px -12px rgba(22, 28, 52, 0.28);
+    animation: shelf-notes-announce-in 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .na-arrow {
+    position: absolute;
+    top: -6px;
+    width: 12px;
+    height: 12px;
+    background: var(--b3-theme-background, #fff);
+    border-left: 1px solid color-mix(in srgb, var(--b3-theme-on-background, #333) 10%, transparent);
+    border-top: 1px solid color-mix(in srgb, var(--b3-theme-on-background, #333) 10%, transparent);
+    transform: rotate(45deg);
+    border-top-left-radius: 3px;
+  }
+  @keyframes shelf-notes-announce-in {
+    from { opacity: 0; transform: translateY(-7px) scale(0.97); }
+    to { opacity: 1; transform: none; }
+  }
+  .na-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .na-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 11px;
+    background: var(--b3-theme-primary-lightest, rgba(90, 91, 213, 0.14));
+    color: color-mix(in srgb, var(--b3-theme-primary, #5557d0) 78%, var(--b3-theme-on-background, #1d2130));
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.2px;
+  }
+  .na-pill-ico,
+  .na-close-ico {
+    flex: none;
+  }
+  .na-close {
+    margin-left: auto;
+    width: 24px;
+    height: 24px;
+    display: inline-grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: color-mix(in srgb, var(--b3-theme-on-background, #333) 55%, transparent);
+    cursor: pointer;
+  }
+  .na-close:hover {
+    background: var(--b3-list-hover, rgba(0, 0, 0, 0.05));
+    color: var(--b3-theme-on-background, #333);
+  }
+  .notes-announce h2 {
+    margin: 0 0 4px;
+    font-size: 16px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    line-height: 1.4;
+    color: var(--b3-theme-on-background, #1d2130);
+  }
+  .na-desc {
+    margin: 0 0 11px;
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: color-mix(in srgb, var(--b3-theme-on-background, #333) 76%, transparent);
+  }
+  .na-visual {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 62px;
+    margin-bottom: 11px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--b3-theme-on-background, #333) 4%, transparent);
+    border: 1px solid color-mix(in srgb, var(--b3-theme-on-background, #333) 6%, transparent);
+    overflow: hidden;
+  }
+  .na-mini {
+    width: 74px;
+    height: 42px;
+    box-sizing: border-box;
+    padding: 6px 7px;
+    border-radius: 6px;
+    background: var(--b3-theme-background, #fff);
+    border: 1px solid color-mix(in srgb, var(--b3-theme-on-background, #333) 10%, transparent);
+    box-shadow: 0 2px 5px -3px rgba(22, 28, 52, 0.18);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .na-mini.mid {
+    transform: translateY(-3px) scale(1.04);
+    border-color: color-mix(in srgb, var(--b3-theme-primary, #5557d0) 38%, transparent);
+    box-shadow: 0 4px 10px -4px color-mix(in srgb, var(--b3-theme-primary, #5557d0) 32%, transparent);
+  }
+  .na-mini-top {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .na-mini-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--b3-theme-primary, #5a5bd5);
+  }
+  .na-mini-dot.c2 {
+    background: #8363dd;
+  }
+  .na-mini-dot.c3 {
+    background: #d9962f;
+  }
+  .na-mini-tag {
+    width: 17px;
+    height: 6px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--b3-theme-on-background, #333) 8%, transparent);
+  }
+  .na-mini-line {
+    height: 3px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--b3-theme-on-background, #333) 12%, transparent);
+  }
+  .na-mini-line.w1 {
+    width: 88%;
+  }
+  .na-mini-line.w2 {
+    width: 64%;
+  }
+  .na-mini-foot {
+    margin-top: auto;
+    display: flex;
+    gap: 3px;
+  }
+  .na-mini-foot i {
+    width: 5px;
+    height: 5px;
+    border-radius: 1.5px;
+    background: color-mix(in srgb, var(--b3-theme-on-background, #333) 12%, transparent);
+  }
+  .na-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .na-primary {
+    height: 32px;
+    padding: 0 14px;
+    border: 0;
+    border-radius: 8px;
+    background: var(--b3-theme-primary, #5557d0);
+    color: var(--b3-theme-on-primary, #fff);
+    font-size: 12.5px;
+    font-weight: 550;
+    cursor: pointer;
+    white-space: nowrap;
+    box-shadow: 0 2px 6px -1px color-mix(in srgb, var(--b3-theme-primary, #5557d0) 40%, transparent);
+    transition: filter var(--reword-dur-fast, 150ms) var(--reword-ease, ease);
+  }
+  .na-primary:hover {
+    filter: brightness(1.07);
+  }
+  .na-ghost {
+    height: 32px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: color-mix(in srgb, var(--b3-theme-on-background, #333) 60%, transparent);
+    font-size: 12.5px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .na-ghost:hover {
+    background: var(--b3-list-hover, rgba(0, 0, 0, 0.05));
+    color: var(--b3-theme-on-background, #333);
+  }
+  .na-hint {
+    margin-left: auto;
+    font-size: 11px;
+    color: color-mix(in srgb, var(--b3-theme-on-background, #333) 38%, transparent);
+    white-space: nowrap;
+  }
+  /* 宿主的全局 `svg{fill:currentColor}` 会压过线稿图标自带的 fill="none"（同 NotesBrowserView） */
+  .notes-announce :global(svg[fill="none"]) {
+    fill: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .notes-announce,
+    .shelf-new-badge {
+      animation: none;
+    }
+  }
 </style>

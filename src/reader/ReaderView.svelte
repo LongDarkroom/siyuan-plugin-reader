@@ -369,6 +369,11 @@ import { getLogger } from "../core/logger.ts";
     parseLocatorInput,
     snapFractionToMarks,
   } from "./locator.ts";
+  // 2026-12-12：「页」是视口产物（窗口宽 / 栏数 / 字号一变就重新分页），
+  // 所以除了 cfi/fraction 再存一份**内容指纹**（当前视口第一段文字），
+  // 恢复时用它核对并纠偏 —— 详见 page-anchor.ts 顶部说明。
+  import { findTextRange, normalizeAnchorText, sameAnchorText, textFromRange } from "./page-anchor.ts";
+  import { encodeBookDeepLink } from "./book-deeplink.ts";
 
   // ============================================================
   // [DEBUG] REword 阅读器调试日志模块（Bug 排查专用）
@@ -498,6 +503,8 @@ import { getLogger } from "../core/logger.ts";
   export let onBack: (() => void) | undefined = undefined;
   /** 独立 Tab 模式：关闭当前 Tab（未提供时 ‹ 退化为 onBack） */
   export let onCloseTab: (() => void) | undefined = undefined;
+  /** 2026-12-16：保存笔记 Toast 里的「查看全部笔记 →」入口（由 reader-tab 注入 openNotesTab） */
+  export let onOpenNotes: (() => void) | undefined = undefined;
   /** 2026-10-26 路线 A：移动端全屏浮层模式。
    *  true 时 ‹ 按钮的语义是「返回书架」（关掉阅读层、露出下层书架层），
    *  文案也不再是桌面 Tab 的「关闭阅读（书架在侧边栏）」。 */
@@ -2298,6 +2305,165 @@ import { getLogger } from "../core/logger.ts";
    */
   let progressRestoreInFlight = false;
   /**
+   * 2026-12-12：**恢复锚**（文本指纹）。
+   *
+   * 用户报的两个现象（拖窗口改大小 → 页码变了不准确；退出重进（保留 tab）→ 位置偏）
+   * 是同一个根因：`page` / `fraction` 是**在某一版式下**算出来的坐标，而 EPUB 的页
+   * 是视口产物 —— 窗口宽、栏数、字号、行高、边距任一变化都会重新分页，同一个
+   * fraction 就落到别的字上。`cfi` 抗版式变化，但只到元素级，元素跨页时会落到该
+   * 元素起点（视觉上偏几行到半页）。
+   *
+   * 所以恢复时先按 page/cfi/fraction 落位，再拿「存档的当前页首段文字」核对：
+   *   · 一致 → 认为到位，解锁；
+   *   · 不一致 → 在本章里找到这段文字，重新落到同一段（内容坐标 + 页内偏移）。
+   * 校准跑多次，因为 init 之后还有字体回流 / 图片撑高 / 自动版式重算，每一次
+   * 都可能把位置推走（书内嵌字体加载完可到 2~4 秒）；**用户一动就立即解锁**，
+   * 绝不和用户抢。所以窗口给到 4 秒多，成本只是每道比对一次首段文字。
+   */
+  const RESTORE_SETTLE_MS = [120, 420, 900, 1600, 2800, 4200];
+  let restoreAnchor: { text: string; until: number } | null = null;
+  let userMovedSinceRestore = false;
+  /** 深链跳转的「压过恢复校准」窗口（毫秒时间戳；见 armRestoreAnchor） */
+  let suppressRestoreAnchorUntil = 0;
+  /** 最近一次用户真实手势时刻（见 markUserGesture / alignToDeepLinkAnchor） */
+  let lastUserGestureAt = 0;
+  let restoreSettleTimers: any[] = [];
+  /** 当前用户位置的文本指纹（随进度一起落盘；与布局无关） */
+  let anchorText = "";
+
+  /**
+   * 位置字段是否该冻结（不更新 UI 百分比、不落盘）。
+   *
+   * 三个来源都会让 relocate 报出「暂时不对」的 fraction：
+   *   ① 恢复期（还没落位，fraction 常是 0）；
+   *   ② 重排窗口（ResizeObserver → render 期间总页数正在变）；
+   *   ③ 恢复校准期（指纹还没对上）。
+   * 冻结只影响**位置**字段：章节、目录高亮、已读统计照常更新。
+   * 用户一旦自己翻页/滚动（userMovedSinceRestore）立刻解冻 ——
+   * 否则会把用户真实翻页的位置吞掉，那才是真的丢进度。
+   */
+  function positionFrozen(): boolean {
+    if (progressRestoreInFlight) return true;
+    if (userMovedSinceRestore) return false;
+    if (restoreAnchor && Date.now() < restoreAnchor.until) return true;
+    // 重排后的 relocate 报的是「新分页下的位置」，回锚尚未完成的这 900ms 内不可信
+    return Date.now() - lastRelayoutAtMs < 900;
+  }
+
+  /** 取某个 section 的内容文档（纠偏时要把指纹在它里面定位） */
+  function sectionDocOf(index: number): Document | null {
+    try {
+      const contents: any[] = (view?.renderer as any)?.getContents?.() ?? [];
+      for (const c of contents) {
+        if (Number(c?.index) === index && c?.doc) return c.doc as Document;
+      }
+      return (contents[0]?.doc as Document) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 把视口拉回存档的文本锚。
+   * 只在「恢复锚有效 + 用户还没操作」时动作；找不到那段文字就放弃（绝不乱跳）。
+   */
+  function alignToRestoreAnchor(why: string): void {
+    const a = restoreAnchor;
+    if (!a || !view || isDestroyed) return;
+    if (userMovedSinceRestore) { restoreAnchor = null; return; }
+    if (Date.now() > a.until) { restoreAnchor = null; return; }
+    if (isPdfBook()) { restoreAnchor = null; return; } // PDF 是固定版式，页级定位就够
+    const cur = textFromRange((view as any)?.lastLocation?.range ?? null);
+    if (sameAnchorText(cur, a.text)) { restoreAnchor = null; return; }
+    const idxRaw = Number((view as any)?.lastLocation?.index);
+    const idx = Number.isFinite(idxRaw) && idxRaw >= 0 ? idxRaw : 0;
+    const doc = sectionDocOf(idx);
+    if (!doc) return;
+    const range = findTextRange(doc, a.text);
+    if (!range) { restoreAnchor = null; return; }
+    console.info("[REword] 文本锚纠偏", { why, index: idx, want: a.text.slice(0, 12), got: cur.slice(0, 12) });
+    void goToLocator(view, { kind: "section", index: idx, anchor: () => range }, locatorCtx());
+  }
+
+  /**
+   * 重排（拖窗口 / 改字号 / 进沉浸）回锚后的「最后一公里」。
+   *
+   * 重排已有的回锚是按 **CFI** 做的，而 CFI 只到元素级：元素跨页时会落到元素起点，
+   * 视觉上就是偏几行到半页。这里再用「重排前那一眼的页首文字」核对一次，
+   * 不一致就把页面挪到那段文字 —— 内容坐标 + 页内偏移，两者都稳。
+   */
+  function refineByTextAnchor(want: string, why: string): void {
+    const text = normalizeAnchorText(want);
+    if (!text || !view || isDestroyed || isPdfBook() || userMovedSinceRestore) return;
+    const cur = textFromRange((view as any)?.lastLocation?.range ?? null);
+    if (sameAnchorText(cur, text)) return;
+    const idxRaw = Number((view as any)?.lastLocation?.index);
+    const idx = Number.isFinite(idxRaw) && idxRaw >= 0 ? idxRaw : 0;
+    const doc = sectionDocOf(idx);
+    if (!doc) return;
+    const range = findTextRange(doc, text);
+    if (!range) return;
+    console.info("[REword] 重排后按文本锚微调", { why, index: idx, want: text.slice(0, 12) });
+    void goToLocator(view, { kind: "section", index: idx, anchor: () => range }, locatorCtx());
+  }
+
+  /** 开书恢复后启动多道校准（用户一动即全部作废） */
+  function armRestoreAnchor(text: string): void {    for (const t of restoreSettleTimers) clearTimeout(t);
+    restoreSettleTimers = [];
+    // 2026-12-12：深链（「回原文」）跳转是**显式导航**，优先级高于开书进度恢复。
+    // 若这里还起校准，视口会被 settle 拽回存档进度 —— 用户看到的就是
+    // 「点了回原文，跳过去了，一两秒后又自己跳走」。
+    if (Date.now() < suppressRestoreAnchorUntil) return;
+    const wanted = normalizeAnchorText(text);
+    if (!wanted || isPdfBook()) { restoreAnchor = null; return; }
+    userMovedSinceRestore = false;
+    restoreAnchor = { text: wanted, until: Date.now() + RESTORE_SETTLE_MS[RESTORE_SETTLE_MS.length - 1] + 600 };
+    for (const ms of RESTORE_SETTLE_MS) {
+      restoreSettleTimers.push(
+        setTimeout(() => {
+          if (isDestroyed) return;
+          alignToRestoreAnchor(`settle@${ms}`);
+        }, ms),
+      );
+    }
+  }
+
+  /**
+   * tab 恢复（思源重启后保留页签）时，组件挂载即开书，此刻 `.reader-stage`
+   * 可能还没被布局量过（clientWidth/Height 为 0）。自动版式在这种情况下会
+   * 「等下一次 applyStyles」，于是先用默认版式落位 → 尺寸到位后重排 → 位置偏。
+   * 开书前等一小会儿（最多 900ms），让版式推导拿到真实尺寸。
+   */
+  function waitForStageSize(maxMs = 900): Promise<boolean> {
+    return new Promise((resolve) => {
+      const probed = () => {
+        const el = readerStageEl ?? readerViewEl;
+        return !!el && el.clientWidth >= 200 && el.clientHeight >= 200;
+      };
+      if (probed()) { resolve(true); return; }
+      const t0 = Date.now();
+      // ⚠️ 用 setTimeout 而不是 requestAnimationFrame：思源重启时恢复的页签常是
+      // **后台 tab**，后台的 rAF 会被浏览器暂停 ⇒ Promise 永不 resolve ⇒ 书打不开。
+      // setTimeout 在后台也会跑（会被节流到 1s，但兜底定时器保证最多等 maxMs）。
+      let done = false;
+      const finish = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        resolve(ok);
+      };
+      const step = () => {
+        if (done) return;
+        if (isDestroyed) { finish(false); return; }
+        if (probed()) { finish(true); return; }
+        if (Date.now() - t0 >= maxMs) { finish(false); return; }
+        setTimeout(step, 16);
+      };
+      setTimeout(step, 16);
+      // 绝对兜底：即使 step 被节流，也在 maxMs + 100 内放行（宁可早开书，不许卡住）
+      setTimeout(() => finish(probed()), maxMs + 100);
+    });
+  }
+  /**
    * 崩溃安全日志（P3）：saveData 是异步的，整页重载时可能没写完。
    * 每次 relocate 只在内存里记最新位置（零 I/O），页面隐藏/关闭时同步写
    * localStorage；下次开书若它比已落盘的 lastReadAt 更新，就用它恢复。
@@ -2345,6 +2511,8 @@ import { getLogger } from "../core/logger.ts";
         cfi: lastKnownProgress.cfi,
         page: lastKnownProgress.page,
         zoom: lastKnownProgress.zoom,
+        // 崩溃兜底也要带指纹：Journal 比索引新时用它恢复，缺了它就只能回到元素起点
+        anchorText: lastKnownProgress.anchorText,
         ts: Date.now(),
       };
       // 只留最近 30 本，长期使用不会无限膨胀
@@ -2371,6 +2539,7 @@ import { getLogger } from "../core/logger.ts";
       // 🔴 2026-12-03：zoom 是 ZoomState 对象（{kind:'fit-width'} 等），不是 number。
       // 旧判断 `typeof === "number"` 恒假 ⇒ 崩溃后恢复永远拿不到缩放状态。
       if (j.zoom && typeof j.zoom === "object") merged.zoom = j.zoom;
+      if (typeof j.anchorText === "string" && j.anchorText) merged.anchorText = j.anchorText;
       return merged;
     } catch { return stored; }
   }
@@ -4230,6 +4399,10 @@ import { getLogger } from "../core/logger.ts";
         const relocReason = d?.reason;
         if (relocReason && relocReason !== "navigation" && relocReason !== "anchor") {
           releaseRelayoutAnchor();
+          // 2026-12-12：用户自己动了（翻页 / 滚动 / 拖动进度条）⇒ 恢复锚立即作废，
+          // 之后任何纠偏都不许再执行，否则会和用户抢位置。
+          if (restoreAnchor) restoreAnchor = null;
+          userMovedSinceRestore = true;
         }
         // 🔴 2026-12-03 进度丢失修复（二）：fraction 缺失**不能当 0**。
         //
@@ -4241,8 +4414,13 @@ import { getLogger } from "../core/logger.ts";
         // 这正是「有时记得住、有时要重看」最直接的成因。
         const hasFrac = typeof d?.fraction === "number" && Number.isFinite(d.fraction);
         const frac = hasFrac ? d.fraction : progress; // 缺失时沿用上一次的 UI 值，不闪 0%
-        progress = frac;
-        if (!dragging) progressText = fmtPct(frac);
+        // 2026-12-12：冻结期（恢复 / 重排 / 校准）里 fraction 是「还没回锚的临时坐标」，
+        // 推到界面上就是百分比乱跳（拖窗口时最明显）。位置数字等回锚完成再更新。
+        const frozenPos = positionFrozen();
+        if (!frozenPos) {
+          progress = frac;
+          if (!dragging) progressText = fmtPct(frac);
+        }
         totalSections = view.book?.sections?.length ?? 0;
         // [2026-09-01] Phase 1:PDF 当前页反推 + 标题联动「第 N/T 页」
         if (isPdfBook()) {
@@ -4302,6 +4480,14 @@ import { getLogger } from "../core/logger.ts";
         // 旧写法 `{ cfi: d?.cfi, fraction: frac }` 在 cfi 缺失时传 undefined 尚可，
         // 但 fraction 缺失时传的是 0 ⇒ 把存储里的真实位置抹成 0%。
         const savePayload: any = {};
+        // 2026-12-12：文本指纹 —— 与布局无关的「我在哪一段」。
+        // 从 relocate 的 range 直接取（不额外扫 DOM），冻结期不更新，
+        // 否则会把重排后的错误位置记成「用户所在处」。
+        const anchorNow = textFromRange((d?.range ?? (view as any)?.lastLocation?.range) ?? null);
+        if (!frozenPos && anchorNow) {
+          anchorText = anchorNow;
+          savePayload.anchorText = anchorNow;
+        }
         if (hasFrac) savePayload.fraction = frac;
         if (typeof d?.cfi === "string" && d.cfi) savePayload.cfi = d.cfi;
         if (isPdfBook()) {
@@ -4322,10 +4508,12 @@ import { getLogger } from "../core/logger.ts";
         // 之后无论 fraction 是否为 0 都保存 —— 用户回到第一页也是有效进度。
         if (skipNextRelocateSave) {
           skipNextRelocateSave = false;
-        } else if (progressRestoreInFlight) {
-          // 恢复期（openView → init 落位）的 relocate 一律不落盘：
-          // 这期间报的 fraction 是「还没分页」的 0，存下去就是进度归零。
-          // 落位完成后 openBook 会按实际落点回写一次。
+        } else if (positionFrozen()) {
+          // 恢复期 / 重排窗口 / 校准期：位置字段一律不落盘。
+          // 恢复期报的 fraction 是「还没分页」的 0；重排后报的是「回锚前的临时坐标」。
+          // 两种写下去都会把好数据变坏（表现为下次打开偏几页 / 回到开头）。
+          // 回锚完成后的下一次正常 relocate 会把正确值写进去；
+          // openBook 落位时另有一次「按实际落点回写」兜底。
         } else if (Object.keys(savePayload).length) {
           // 空 payload 不必进防抖队列（合并式写入下它只会刷新 lastReadAt）
           scheduleProgressSave(savePayload);
@@ -4386,6 +4574,22 @@ import { getLogger } from "../core/logger.ts";
       console.info("[REword] build:", PLUGIN_VERSION || "unknown");
       markStage("view.init（定位+首次渲染）");
       const saved = withJournalProgress(bookId, store.getProgress(bookId));
+      // 2026-12-12：**先定版式，再落位**。
+      //
+      // 「退出重进（保留 tab）位置偏」的时序根因：组件挂载即开书，此刻
+      // `.reader-stage` 可能还没被量过尺寸（clientWidth 为 0），自动版式拿不到
+      // 输入 ⇒ 用默认字号/栏数分页并落位；随后尺寸到位、字号栏宽一起变 ⇒ 重排
+      // ⇒ 落位偏掉。`cfi` 虽抗版式变化，但元素跨页时只回到元素起点。
+      // 所以这里先等尺寸（最多 900ms，量不到就照旧继续，不影响开书速度），
+      // 再把当前设置（含自动版式推导出的字号/栏宽/边距）应用到 renderer，
+      // 让 init 的第一次分页就用最终几何。
+      await waitForStageSize();
+      try {
+        settings = settingsStore.get();
+        applyStyles();
+      } catch (__swallowErr) {
+        logSwallow(__swallowErr, "ReaderView.svelte · openBook 落位前 applyStyles", "debug");
+      }
       // 2026-10-09 新增：在 view.init **之前**恢复「已读 N/M」的访问集。
       //
       // 🔴 时机是关键 —— 早一行就会丢数据：
@@ -4475,6 +4679,12 @@ import { getLogger } from "../core/logger.ts";
         if (isTrusted(landedFrac)) {
           fix.fraction = landedFrac;
           if (typeof landed?.cfi === "string" && landed.cfi) fix.cfi = landed.cfi;
+          // 落点可信时顺带记下「这一页开头的文字」，下次恢复拿它核对（见 restoreAnchor）
+          const landedAnchor = textFromRange(landed?.range ?? null);
+          if (landedAnchor) {
+            anchorText = landedAnchor;
+            fix.anchorText = landedAnchor;
+          }
         } else {
           // 异常路径才打日志：落点不可信时不覆盖存储。
           console.warn("[REword] 恢复落点与存档偏差过大，不回写进度", {
@@ -4495,6 +4705,10 @@ import { getLogger } from "../core/logger.ts";
       // 若留在 true 会把用户落位后的**第一次真实翻页**也吞掉。
       progressRestoreInFlight = false;
       skipNextRelocateSave = false;
+      // 2026-12-12：落位后仍可能被推走（字体回流 / 图片撑高 / 自动版式重算 /
+      // 思源 tab 恢复时尺寸到位），所以按存档的「页首文字」再校准几道。
+      // 用户一动（翻页/滚动/按键）就作废 —— 见 markUserGesture / relocate 分支。
+      armRestoreAnchor(String(saved?.anchorText ?? ""));
       markStage("构建目录/章节标记");
       try {
         // [2026-09-01] Phase 1:PDF 与 EPUB 走不同数据源,但 tocItems 形态一致
@@ -5077,6 +5291,18 @@ import { getLogger } from "../core/logger.ts";
     lastActivityAt = n;
   }
 
+  /** 计入「用户自己移动了位置」的手势（不含 pointermove：划过不算） */
+  const USER_GESTURE_EVENTS = ["pointerdown", "wheel", "keydown", "touchstart"] as const;
+  function markUserGesture(): void {
+    // 2026-12-12：无条件记时间戳。深链补位（alignToDeepLinkAnchor）靠它判断
+    // 「用户已经自己动了」—— 那种情况下 900/1800ms 的补位必须让路，
+    // 否则刚点完链接又自己滚了一下，会被拽回去。
+    lastUserGestureAt = Date.now();
+    if (!restoreAnchor) return;
+    restoreAnchor = null;
+    userMovedSinceRestore = true;
+  }
+
   /** 本地日期 key（YYYY-MM-DD），与 bookshelf-store 的 localDateKey 同口径 */
   function timerDayKey(ts: number): string {
     const d = new Date(ts);
@@ -5097,11 +5323,20 @@ import { getLogger } from "../core/logger.ts";
     for (const ev of TIMER_ACTIVITY_EVENTS) {
       readerViewEl.addEventListener(ev, markReaderActivity, { capture: true, passive: true });
     }
+    // 2026-12-12：用户真实手势 ⇒ 立刻放弃「恢复校准」，绝不和用户抢位置。
+    // 用容器级 capture 监听（与上面的活跃信号同源，都是被动读取，不干预默认行为）。
+    // pointermove 不计入：鼠标划过页面不是「用户在阅读中移动位置」。
+    for (const ev of USER_GESTURE_EVENTS) {
+      readerViewEl.addEventListener(ev, markUserGesture, { capture: true, passive: true });
+    }
   }
   function unbindTimerActivity(): void {
     if (!readerViewEl) return;
     for (const ev of TIMER_ACTIVITY_EVENTS) {
       readerViewEl.removeEventListener(ev, markReaderActivity, { capture: true });
+    }
+    for (const ev of USER_GESTURE_EVENTS) {
+      readerViewEl.removeEventListener(ev, markUserGesture, { capture: true });
     }
   }
 
@@ -6408,7 +6643,8 @@ import { getLogger } from "../core/logger.ts";
       await annStore.upsert({ id: it.id, note, blockId: it.blockId, docId: it.docId });
       cancelAnnotNote();
       refreshAnnotsList();
-      toast(note ? t("笔记已保存") : t("笔记已清空"));
+      if (note) toastNoteSaved(t("笔记已保存"));
+      else toast(t("笔记已清空"));
     } catch (__swallowErr) {
       logSwallow(__swallowErr, "ReaderView.svelte · saveAnnotNote", "warn");
       toast(t("笔记保存失败"));
@@ -6807,6 +7043,12 @@ import { getLogger } from "../core/logger.ts";
   //   PDF 不生成 cfi，自动跳过。
   let resizeGestureCfi: string | null = null;
   /**
+   * 2026-12-12：重排前那一眼的「页首文字」。
+   * CFI 回锚只到元素级（元素跨页时落在元素起点），补这一个内容指纹，
+   * 重排落定后再把页内偏移也对上 —— 见 refineByTextAnchor。
+   */
+  let resizeGestureText = "";
+  /**
    * 2026-11-20：沉浸进出的「锚点锁定窗」。
    * 沉浸切换会让思源外框恢复 / 让位，窗口尺寸会连续抖动好几次（宿主 resize、
    * iframe resize、自动版式重算），每次抖动都会重新调度一次重排。若每次都重抓
@@ -6894,11 +7136,14 @@ import { getLogger } from "../core/logger.ts";
         const c = visibleCfiNow();
         if (c) resizeGestureCfi = c;
       }
+      // 与 CFI 同时抓「页首文字」：CFI 只到元素级，重排后元素若是跨页的，
+      // 落点会漂到元素起点（视觉上偏几行到半页），文本锚负责把页内偏移补回来。
+      resizeGestureText = textFromRange((view as any)?.lastLocation?.range ?? null);
     }
     if (readerRelayoutTimer) clearTimeout(readerRelayoutTimer);
     readerRelayoutTimer = setTimeout(() => {
       readerRelayoutTimer = null;
-      if (!readerViewEl || !readerStageEl) { resizeGestureCfi = null; return; }
+      if (!readerViewEl || !readerStageEl) { resizeGestureCfi = null; resizeGestureText = ""; return; }
       // 1) 强制浏览器重排，确保 flex 高度已更新到最新窗口尺寸
       void readerStageEl.getBoundingClientRect();
       // 2026-11-20 自动版式：窗口尺寸是推导输入之一，必须重算列宽/栏数/边距，
@@ -6913,7 +7158,9 @@ import { getLogger } from "../core/logger.ts";
       //    延后一小段：foliate 的 ResizeObserver 重锚是异步（render→scrollToAnchor），
       //    必须等它先完成，否则会被它的跳位覆盖。
       const anchor = resizeGestureCfi;
+      const anchorTxt = resizeGestureText;
       resizeGestureCfi = null;
+      resizeGestureText = "";
       if (anchor && !isPdfBook()) {
         setTimeout(() => {
           // 2026-12-06：批注卡编辑期间不回锚（goTo 会抢焦点收键盘，见 shouldKeepNoteFocus）
@@ -6928,7 +7175,13 @@ import { getLogger } from "../core/logger.ts";
           if (relayoutAnchorHold && Date.now() < relayoutAnchorHold.until) {
             setTimeout(() => verifyRelayoutAnchor(anchor), 260);
           }
+          // 2026-12-12：CFI 只到元素，再用文本锚把页内偏移对齐（跨页元素才不会偏半页）。
+          // 放在 goTo 之后一小段：等它这一轮 render 落定，否则会被覆盖。
+          if (anchorTxt) setTimeout(() => refineByTextAnchor(anchorTxt, "relayout"), 220);
         }, 80);
+      } else if (anchorTxt) {
+        // CFI 抓不到（PDF 之外的竖排 / 坐标点落在空白）时，文本锚就是唯一的锚
+        setTimeout(() => refineByTextAnchor(anchorTxt, "relayout-text-only"), 140);
       }
     }, 200);
   }
@@ -7595,7 +7848,7 @@ import { getLogger } from "../core/logger.ts";
     return !!t.closest(
       ".rwd-backdrop, .reader-popover, .reader-dict-popup, .reader-footnote, " +
       ".reader-more-menu, .reader-sel-toolbar, .reader-note-editor, .reader-imgv, " +
-      ".reader-hint-panel, .reader-side-resizer, .reader-ai-dock"
+      ".reader-hint-panel, .reader-side-resizer, .reader-ai-dock, .aiq-card"
     );
   }
 
@@ -12439,7 +12692,7 @@ import { getLogger } from "../core/logger.ts";
       author: meta?.author || "",
       chapterTitle: resolveChapterTitle(currentSectionIndex) || chapterLabel,
       createdAt: Date.now(),
-      deepLink: buildBookDeepLinkUrl(currentCfi()),
+      deepLink: buildBookDeepLinkUrl(currentCfi(), { anchor: anchorText }),
     });
     if (!md) return { ok: false as const, error: t("笔记内容为空，未写入") };
     try {
@@ -12697,9 +12950,47 @@ import { getLogger } from "../core/logger.ts";
     };
   }
 
+  /**
+   * 深链跳转后的「最后一公里」（2026-12-12）：按链接里带的页首文字把视口拉到同一段。
+   *
+   * 为什么 cfi 不够：cfi 是元素级坐标，元素跨页时 goTo 落到**元素起点**，
+   * 视觉上偏几行到半页。链接里那串「发送时那一页的首段文字」带页内偏移，
+   * 两头都稳。找不到就放弃（绝不乱跳）。
+   * 试三次是因为刚开书：字体回流 / 图片撑高会再推一次位置。
+   */
+  function alignToDeepLinkAnchor(want: string): void {
+    const text = normalizeAnchorText(want);
+    if (!text || isDestroyed || isPdfBook()) return;
+    const jumpAt = Date.now();
+    const run = (why: string) => {
+      if (isDestroyed || !view) return;
+      // 用户已经自己动过（翻页/滚动/按键）→ 后面的补位一律让路，绝不和用户抢
+      if (lastUserGestureAt > jumpAt) return;
+      const cur = textFromRange((view as any)?.lastLocation?.range ?? null);
+      if (sameAnchorText(cur, text)) return;
+      const idxRaw = Number((view as any)?.lastLocation?.index);
+      const idx = Number.isFinite(idxRaw) && idxRaw >= 0 ? idxRaw : 0;
+      const doc = sectionDocOf(idx);
+      if (!doc) return;
+      const range = findTextRange(doc, text);
+      if (!range) return;
+      console.info("[REword] 深链按文字锚补位", { why, index: idx, want: text.slice(0, 12) });
+      void goToLocator(view, { kind: "section", index: idx, anchor: () => range }, locatorCtx());
+    };
+    for (const ms of [260, 900, 1800]) setTimeout(() => run(`deeplink@${ms}`), ms);
+  }
+
   /** C 跳转定位（由 ReaderTabController.focusAnnotation 调用）：等待 foliate view 就绪 → goTo 跳转 → 弹查看气泡 */
-  export async function focusAnnotation(cfi: string) {
+  export async function focusAnnotation(cfi: string, anchorTextHint?: string) {
     if (!cfi) return;
+    // 2026-12-12：深链是显式导航 —— 压掉「开书进度恢复」的多道校准（详见 armRestoreAnchor）。
+    // ⚠️ 这里**不设** userMovedSinceRestore：那个标志同时被 `refineByTextAnchor`
+    //    （拖窗口重排后的页内微调）当成「用户已接管，别再动」的闸门，设了它等于
+    //    废掉刚做好的重排定位。清掉 restoreAnchor 就够让 positionFrozen() 不再拦落盘。
+    suppressRestoreAnchorUntil = Date.now() + 8000;
+    restoreAnchor = null;
+    for (const tm of restoreSettleTimers) clearTimeout(tm);
+    restoreSettleTimers = [];
     // 2026-09-09 P1：矩形标注深链（cfi 字段携带 `pdf-rect:<标注id>` 标记）
     // → 按页码跳页 → 矩形闪烁强调。不进 foliate goTo（矩形标注无 CFI）。
     if (cfi.startsWith("pdf-rect:")) {
@@ -12723,6 +13014,8 @@ import { getLogger } from "../core/logger.ts";
     } catch (e) {
       console.warn("[REword] focusAnnotation goTo 失败:", e);
     }
+    // 2026-12-12：补页内偏移 —— 链接里带了「发送时那一页的首段文字」就用它核对一次
+    alignToDeepLinkAnchor(String(anchorTextHint ?? ""));
     // 跳转后高亮应已在视口；按 cfi 反查记录并弹查看气泡（无矩形 → 顶部居中）
     showViewerForCfi(cfi);
   }
@@ -13222,6 +13515,26 @@ import { getLogger } from "../core/logger.ts";
   /** 提示条类型（2026-11-03）：error 用于失败提示，加红色描边以便一眼分辨。 */
   let toastKind: "info" | "error" = "info";
 
+  /** 2026-12-16：普通提示条上的可选动作按钮（与「撤销」互斥，同一时刻最多一个） */
+  let toastAction: { label: string; onClick: () => void } | null = null;
+  /** 动作回调抛错不应把提示条留在半关闭状态 */
+  function runToastAction(): void {
+    const act = toastAction;
+    toastAction = null;
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    toastMsg = "";
+    toastUndo = false;
+    toastKind = "info";
+    try {
+      act?.onClick();
+    } catch (e) {
+      console.warn("[REword] Toast 动作执行失败:", e);
+    }
+  }
+
   /**
    * 顶部提示条。
    *
@@ -13229,13 +13542,25 @@ import { getLogger } from "../core/logger.ts";
    * （消息 + 停留时长 + info/error 类型），且都写了 `as any` 压类型错误
    * ⇒ 这些参数从未生效：所有提示（含「AI 翻译失败」这类错误）一律 1.8 秒后消失。
    * 现在把两个参数真正实现：时长按调用点生效，error 加红色描边。
+   * 2026-12-16：加第 4 个可选参数 action（带按钮，如「查看全部笔记 →」）。
    */
-  function toast(msg: string, durationMs = 1800, kind: "info" | "error" = "info") {
+  function toast(
+    msg: string,
+    durationMs = 1800,
+    kind: "info" | "error" = "info",
+    action: { label: string; onClick: () => void } | null = null,
+  ) {
     toastMsg = msg;
     toastUndo = false;
     toastKind = kind;
+    toastAction = action;
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { toastMsg = ""; toastUndo = false; toastKind = "info"; }, durationMs);
+    toastTimer = setTimeout(() => {
+      toastMsg = "";
+      toastUndo = false;
+      toastKind = "info";
+      toastAction = null;
+    }, durationMs);
   }
 
   /** 带「撤销」按钮的提示（用于删除标注，3 秒内可恢复） */
@@ -13248,9 +13573,24 @@ import { getLogger } from "../core/logger.ts";
   function toastWithUndo(msg: string) {
     toastMsg = msg;
     toastUndo = true;
+    toastAction = null;
     if (toastTimer) clearTimeout(toastTimer);
     // 撤销窗口比普通 toast 长一点（3s），与 pendingDelete 超时一致
     toastTimer = setTimeout(() => { toastMsg = ""; toastUndo = false; }, 3000);
+  }
+
+  /** 2026-12-16：保存笔记后的提示附带「查看全部笔记 →」，点击打开笔记卡片（桌面页签 / 手机浮层） */
+  function toastNoteSaved(msg: string) {
+    toast(msg, 3800, "info", {
+      label: t("查看全部笔记"),
+      onClick: () => {
+        try {
+          onOpenNotes?.();
+        } catch (e) {
+          console.warn("[REword] 打开笔记卡片失败:", e);
+        }
+      },
+    });
   }
 
   // 查词 → 弹窗渲染卡片（同源简化版小窗卡）
@@ -15048,13 +15388,15 @@ import { getLogger } from "../core/logger.ts";
         // 回到速览态 ⇒ 重新只读（不重建 Protyle，卡片也不重新定位）
         noteProtyle?.setEditable(false);
         traceNoteClose("save-update-in-place");
-        toast(t("已更新批注"));
+        if (noteVal.trim()) toastNoteSaved(t("已更新批注"));
+        else toast(t("已更新批注"));
         return;
       }
       traceNoteClose("save-update");
       noteEditor = { ...noteEditor, visible: false, mode: "create", id: null };
       closeSelToolbar();
-      toast(t("已更新批注"));
+      if (noteVal.trim()) toastNoteSaved(t("已更新批注"));
+      else toast(t("已更新批注"));
       // R3：列表刷新 + 侧边栏广播由 annStore.subscribe 单通道触发，不再手动调用
       //
       // 2026-10-08 **移除了这里的 onProtectTab?.()**（原注释写「固定阅读 Tab，避免被数量超限回收顶掉」）。
@@ -15079,7 +15421,8 @@ import { getLogger } from "../core/logger.ts";
       traceNoteClose("save-new");
       noteEditor = { ...noteEditor, visible: false, mode: "create", id: null };
       closeSelToolbar();
-      toast(t("已保存批注"));
+      if (noteVal.trim()) toastNoteSaved(t("笔记已保存"));
+      else toast(t("已保存批注"));
       // 同上：此处原有的 onProtectTab?.() 已移除，理由见上方分支的注释。
     }
   }
@@ -16363,12 +16706,15 @@ import { getLogger } from "../core/logger.ts";
 
   /**
    * 构造「回跳原书」深链（2026-08-29 新增，对齐 Obsidian weave 的双向溯源）。
-   * 形如 siyuan://plugins/siyuan-plugin-reader?data={"bookId":"…","cfi":"…"}（2026-10-13 迁移到独立插件）
+   * 形如 siyuan://plugins/siyuan-plugin-reader?data=b64.<base64url>（2026-10-13 迁移到独立插件；
+   * 2026-12-12 起载荷由 `{bookId,cfi}` 扩成 `{bookId,cfi,title,anchorText}` 并换 base64url，
+   * 见 `book-deeplink.ts` 的模块头注释 —— 老链接仍按 percent 编码 JSON 解析）。
    *  - 思源点击该链接 → 派发 open-siyuan-url-plugin 事件（见 index.ts onOpenBookUrl）
    *    → 打开 / 聚焦该书阅读 Tab → goTo 到 CFI，精确定位回原文。
    *  - 同时符合思源自定义协议约定（<插件名><Tab 类型>），即使思源内核先按内置逻辑
    *    开了一次 Tab，也能带上 bookId 命中同一本书，不会产生空白页签。
-   * @returns Markdown 链接；cfi/bookId 缺失时返回空串（模板里自然留空，不留死链）
+   * @returns Markdown 链接；cfi/bookId 缺失、开关关闭、bookId 不在书架时返回空串
+   *          （模板里自然留空，不留死链）
    */
   /**
    * 深链纯 URL（不含 markdown 包装）。buildBookDeepLink 与矩形标注链接共用。
@@ -16380,19 +16726,36 @@ import { getLogger } from "../core/logger.ts";
    * 不跳转）→ 表现为「不复用已有 Tab + 不定位」。改用插件名后思源只派发
    * open-siyuan-url-plugin 事件，由 index.ts onOpenBookUrl 接手（去重 + 跳转）。
    */
-  function buildBookDeepLinkUrl(cfi: string): string {
+  function buildBookDeepLinkUrl(cfi: string, opts?: { anchor?: string }): string {
     if (!cfi || !bookId) return "";
+    // ① B：用户关掉「附带回原文链接」→ 模板 {{link}} 与 AI 笔记的「回原文」一起留空。
+    //    必须在**这里**收口：AI 笔记那条 composeNoteMarkdown 不读模板，写死 `> [回原文](…)`，
+    //    只改模板管不住它。
+    if (settings?.note?.attachLink === false) return "";
+    // ② A3 生成端自检：bookId 不在书架就别写链接（宁可不留，也不留一条点开报错的死链）。
+    //    书 id 是内容指纹，换版本 / 改书名都会变 —— 这类链接 100% 会在接收端失配。
+    let bookKnown = true;
     try {
-      const data = encodeURIComponent(JSON.stringify({ bookId, cfi }));
-      return `siyuan://plugins/siyuan-plugin-reader?data=${data}`;
-    } catch (__swallowErr) {
-      logSwallow(__swallowErr, "ReaderView.svelte · buildBookDeepLinkUrl", "warn");
+      if (typeof store?.get === "function") bookKnown = !!store.get(bookId);
+    } catch (__e) {
+      // 查询本身出错时按「有」处理：不能因为自检把发送功能弄坏
+      logSwallow(__e, "ReaderView.svelte · buildBookDeepLinkUrl · selfCheck", "debug");
+    }
+    if (!bookKnown) {
+      console.warn("[REword] 生成回原文链接时 bookId 不在书架，已留空", { bookId });
       return "";
     }
+    // ③ A1：带上书名（bookId 失配时按它找回同名书）与页首文字锚（跨版本落到同一段）
+    return encodeBookDeepLink({
+      bookId,
+      cfi,
+      title: String(meta?.title || title || ""),
+      anchorText: String(opts?.anchor ?? anchorText ?? ""),
+    });
   }
 
-  function buildBookDeepLink(cfi: string): string {
-    const url = buildBookDeepLinkUrl(cfi);
+  function buildBookDeepLink(cfi: string, opts?: { anchor?: string }): string {
+    const url = buildBookDeepLinkUrl(cfi, opts);
     return url ? t("[回原文]({url})", { url }) : "";
   }
 
@@ -16437,18 +16800,21 @@ import { getLogger } from "../core/logger.ts";
     const ts = t("{m}月{d}日 {hh}:{mm}", { m: now.getMonth() + 1, d: now.getDate(), hh: String(now.getHours()).padStart(2, "0"), mm: String(now.getMinutes()).padStart(2, "0") });
     // 1. 渲染 markdown（按 linkFormat 模板，缺省时用 simple）
     const template = noteSettings.linkFormat || NOTE_TEMPLATE_PRESETS.simple.template;
+    // 2026-12-12：模板末尾留 `{{link}}` 时，关掉「附带回原文链接」会在正文后留一串空行
+    // （写入文档就是几个空块）→ 统一收尾。trimEnd 对正常模板无影响。
     const md = renderNoteTemplate(template, {
       bookTitle: title || t("阅读"),
       author: bookAuthor || "",
       chapter: chapterLabel || "",
       cfi,
       // 2026-08-29：回跳原书的深链（此前恒为空串，模板里 {{link}} 永远渲染不出东西）
-      link: buildBookDeepLink(cfi),
+      // 2026-12-12：带上页首文字锚；开关关闭 / bookId 不在书架时返回空串
+      link: buildBookDeepLink(cfi, { anchor: anchorText }),
       text,
       note: "",
       image: "",
       date: now.toISOString().slice(0, 10),
-    });
+    }).replace(/\n{3,}\s*$/, "\n").trimEnd();
     // 2. 按 insertPosition 分发
     const pos = noteSettings.insertPosition;
     if (pos === "clipboard") {
@@ -17241,6 +17607,36 @@ import { getLogger } from "../core/logger.ts";
     if (view) syncVisualWithStore(view, annStore, bookId);
   }
 
+  /**
+   * 2026-12-16：思源页签拖拽分屏时，正文 iframe 会吞掉 dragenter/dragover/drop，
+   * 宿主 Wnd 收不到事件 ⇒ 分屏投放区不出现。拖拽思源页签期间在正文上盖一层透明盾，
+   * 让拖放事件落回宿主 DOM 里的 .layout-tab-container 内，从而恢复「拖页签分屏」。
+   */
+  let tabDragShield = false;
+  function onHostTabDragStart(e: DragEvent) {
+    try {
+      const types = Array.from(e.dataTransfer?.types || []);
+      if (types.includes("application/siyuan-tab")) tabDragShield = true;
+    } catch (__swallowErr) {
+      logSwallow(__swallowErr, "ReaderView.svelte · onHostTabDragStart", "debug");
+    }
+  }
+  function onHostTabDragEnd() {
+    tabDragShield = false;
+  }
+  onMount(() => {
+    // dragstart 必须监听**冒泡**阶段：页签的 dragstart 由思源挂在拖拽源（.item）上，
+    // 捕获阶段先于目标阶段执行，那时 dataTransfer 还没写入 application/siyuan-tab。
+    window.addEventListener("dragstart", onHostTabDragStart);
+    window.addEventListener("dragend", onHostTabDragEnd, true);
+    window.addEventListener("drop", onHostTabDragEnd, true);
+    return () => {
+      window.removeEventListener("dragstart", onHostTabDragStart);
+      window.removeEventListener("dragend", onHostTabDragEnd, true);
+      window.removeEventListener("drop", onHostTabDragEnd, true);
+    };
+  });
+
   onDestroy(() => {
     isDestroyed = true; // 2026-10-06：阻断销毁后的 settings 订阅回调
     unsubVocabStore?.();
@@ -17260,6 +17656,10 @@ import { getLogger } from "../core/logger.ts";
     window.removeEventListener("keydown", onAiQuickKeydown, true);
     try { aiqAbort?.abort(); } catch (__swallowErr) { logSwallow(__swallowErr, "ReaderView.svelte · onDestroy · aiqAbort", "debug"); }
     if (aiqThrottle) { clearTimeout(aiqThrottle); aiqThrottle = null; }
+    // 2026-12-12：恢复校准的定时器 —— 组件销毁后不许再碰已死的 view
+    for (const t of restoreSettleTimers) clearTimeout(t);
+    restoreSettleTimers = [];
+    restoreAnchor = null;
     document.removeEventListener("mousemove", healStaleHostDrag, true);
     window.removeEventListener("pagehide", flushProgressOnPageHide);
     document.removeEventListener("visibilitychange", onProgressVisibilityChange);
@@ -18527,6 +18927,10 @@ import { getLogger } from "../core/logger.ts";
 
   <div class="reader-stage" bind:this={readerStageEl}>
     <div class="reader-container" bind:this={container}></div>
+    <!-- 拖拽思源页签分屏时盖住正文 iframe：iframe 会吞掉 drag 事件，透明盾把事件还给宿主 -->
+    {#if tabDragShield}
+      <div class="reader-tab-drag-shield" aria-hidden="true"></div>
+    {/if}
     <!-- [REword 2026-09-02] PDF 界面专属浮层：Apple Pencil 墨迹批注（SVG 层 + 工具栏） -->
     {#if readerMode === "pdf"}
       <PdfOverlay opened={opened} />
@@ -19141,6 +19545,11 @@ import { getLogger } from "../core/logger.ts";
       <span>{toastMsg}</span>
       {#if toastUndo}
         <button class="reader-toast-undo" on:click={undoDelete}>{t("撤销")}</button>
+      {:else if toastAction}
+        <button class="reader-toast-undo reader-toast-action" on:click={runToastAction}>
+          {toastAction.label}
+          <span class="reader-toast-arrow" aria-hidden="true">→</span>
+        </button>
       {/if}
     </div>
   {/if}
@@ -22185,6 +22594,18 @@ import { getLogger } from "../core/logger.ts";
     transition: background 0.15s ease;
   }
   .reader-toast-undo:hover { background: rgba(255, 255, 255, 0.3); }
+  /* 2026-12-16：保存笔记后的「查看全部笔记 →」动作 */
+  .reader-toast-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-weight: 550;
+    white-space: nowrap;
+  }
+  .reader-toast-arrow {
+    font-size: 12px;
+    line-height: 1;
+  }
 
   /* Phase 2 批注编辑 / 查看浮层 */
   .reader-ann-backdrop {
@@ -22345,6 +22766,13 @@ import { getLogger } from "../core/logger.ts";
     /* 兜底背景：iframe 渲染前/透明时透出此色而非思源暗色黑底（黑底闪屏根因之一）。
        实际主题色由 applyContainerBg() 通过 JS 动态覆盖到该元素 background。 */
     background: #ffffff;
+  }
+  /* 宿主页签拖拽期间的透明盾（见 onHostTabDragStart）：不拦截普通交互，只在 drag 期出现 */
+  .reader-tab-drag-shield {
+    position: absolute;
+    inset: 0;
+    z-index: 30;
+    background: transparent;
   }
   .reader-container reword-foliate-view {
     display: block;

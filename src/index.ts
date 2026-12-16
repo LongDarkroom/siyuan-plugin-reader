@@ -24,6 +24,7 @@ import "./reader/foliate-shim.ts";
 import { Plugin, openTab, showMessage, Dialog } from "siyuan";
 import { t, initI18n, saveLang } from "./i18n/index.ts";
 import { ReaderDockController } from "./reader/reader-dock.ts";
+import { parseBookDeepLink, type BookDeepLink } from "./reader/book-deeplink.ts";
 import { getAnnotationStore, initAnnotationStore, flushAnnotationStore } from "./annotation/store-singleton.ts";
 // 2026-11-05 修复「上次标注颜色/线型」记忆断链：onload 必须注入 plugin 并载入配置，
 // 否则 ReaderView 构造时只能拿到内置默认色，且 setLastAnnotationStyle 的落盘因
@@ -37,6 +38,8 @@ import {
 import { initReaderBridge, disposeReaderBridge } from "./ai/reader-bridge.ts";
 // 2026-11-05 AI 页签：把阅读助手提升为思源原生页签（默认跟随活动阅读器）
 import { AiTabController } from "./ai/ai-tab-controller.ts";
+import { NotesTabController } from "./reader/notes-tab-controller.ts";
+import { markNotesOpened } from "./reader/notes-announce.ts";
 import { AiDockController } from "./ai/ai-dock-controller.ts";
 import { AiSessionIO } from "./ai/panel/ai-session-io.ts";
 import { installConsoleFilter } from "./core/console-filter.ts";
@@ -98,6 +101,8 @@ export class ReaderPlugin extends Plugin {
   private aiTabs!: AiTabController;
   /** AI 右栏控制器（思源右侧停靠栏，桌面常驻入口） */
   private aiDock!: AiDockController;
+  /** 笔记卡片页签控制器（2026-12-16：跨书汇总划线与笔记） */
+  private notesTabs!: NotesTabController;
   /**
    * AI 会话持久化 IO（2026-11-08 · P0）。
    *
@@ -167,6 +172,8 @@ export class ReaderPlugin extends Plugin {
       `<symbol id="iconREReader" viewBox="0 0 1024 1024"><g fill="none" stroke="currentColor" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"><path d="M192 256c128-64 256-80 384-48v560c-128-32-256-16-384 48z"/><path d="M832 256c-128-64-256-80-384-48v560c128-32 256-16 384 48z"/><path d="M512 208v560"/></g></symbol>`,
       // 2026-11-05 AI 页签：四角星（助手），与阅读书的页签图标区分
       `<symbol id="iconREAi" viewBox="0 0 1024 1024"><g fill="none" stroke="currentColor" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"><path d="M448 160l64 192 192 64-192 64-64 192-64-192-192-64 192-64z"/><path d="M768 640l24 64 64 24-64 24-24 64-24-64-64-24 64-24z"/></g></symbol>`,
+      // 2026-12-16 笔记卡片页签：圆角卡片 + 三条文本线
+      `<symbol id="iconRENotes" viewBox="0 0 1024 1024"><g fill="none" stroke="currentColor" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"><rect x="192" y="208" width="640" height="608" rx="96"/><path d="M320 400h384M320 528h384M320 656h224"/></g></symbol>`,
     ];
     let iconsOk = 0;
     for (const sym of readerIcons) {
@@ -212,6 +219,14 @@ export class ReaderPlugin extends Plugin {
       getLogger().warn("[RE 阅读器] AI 右栏注册失败", { error: e });
     }
 
+    /* 笔记卡片页签：同样必须在同步阶段注册（书架控制器此刻还没建好，用 getter 懒取） */
+    try {
+      this.notesTabs = new NotesTabController(this, () => this.readerDock?.storeRef ?? null);
+      this.notesTabs.register();
+    } catch (e) {
+      getLogger().warn("[RE 阅读器] 笔记卡片页签注册失败", { error: e });
+    }
+
     /* 阅读页签：ReaderTabController 在其构造函数内自行 addTab（同步） */
 
     /* 顶栏图标：点击打开书架 */
@@ -227,6 +242,13 @@ export class ReaderPlugin extends Plugin {
       langKey: "openShelf",
       hotkey: "",
       callback: () => plugin.openShelfTab(),
+    });
+
+    /* 命令面板入口：笔记卡片（跨书汇总划线与笔记） */
+    this.addCommand({
+      langKey: "笔记卡片",
+      hotkey: "",
+      callback: () => plugin.openNotesTab(),
     });
 
     /* 【临时诊断 · 验完即删】iPad 环境探测：命令面板搜「环境诊断」 */
@@ -507,6 +529,20 @@ export class ReaderPlugin extends Plugin {
       });
     } catch (e) {
       getLogger().warn("[RE 阅读器] 打开书架页签失败", { error: e });
+    }
+  }
+
+  /**
+   * 打开 / 聚焦「笔记卡片」页签（2026-12-16）。
+   * 桌面走思源页签；移动端由控制器改走全屏浮层（openTab 空实现）。
+   */
+  openNotesTab(): void {
+    try {
+      // 任意入口打开过笔记卡片 → 首次引导气泡与「新」角标都不再出现
+      markNotesOpened();
+      this.notesTabs?.open();
+    } catch (e) {
+      getLogger().warn("[RE 阅读器] 打开笔记卡片失败", { error: e });
     }
   }
 
@@ -832,39 +868,40 @@ export class ReaderPlugin extends Plugin {
   }
 
   /**
-   * 深链接处理：解析 `siyuan://plugins/siyuan-plugin-reader?data=...` 中的 bookId + cfi，
+   * 深链接处理：解析 `siyuan://plugins/siyuan-plugin-reader?data=...`，
    * 打开/聚焦该书阅读 Tab 并跳转到对应位置（2026-10-13 迁移：原主插件逻辑搬至此）。
+   * 2026-12-12：解析与「按书名兜底」下沉到 `book-deeplink.ts` / `openDeepLink()`；
+   *              找不到书时**如实提示**（旧实现只 warn，用户点半天没有任何反馈）。
    */
   private onOpenBookUrl = (e: { url?: string }): void => {
     const url = String(e?.url ?? "");
     if (!url) return;
-    let bookId = "";
-    let cfi = "";
-    try {
-      const qIdx = url.indexOf("?");
-      const params = new URLSearchParams(qIdx >= 0 ? url.slice(qIdx + 1) : "");
-      const raw = params.get("data");
-      if (raw) {
-        const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-        bookId = String(parsed?.bookId ?? "");
-        cfi = String(parsed?.cfi ?? "");
-      }
-      if (!bookId) bookId = String(params.get("bookId") ?? "");
-      if (!cfi) cfi = String(params.get("cfi") ?? "");
-    } catch (err) {
-      logSwallow(err, "index.ts · onOpenBookUrl", "warn");
+    const link = parseBookDeepLink(url);
+    if (!link) {
+      getLogger().warn("[RE 阅读器] 回原文链接无法解析", { data: { url: url.slice(0, 120) } });
+      showMessage(t("链接已损坏，无法定位到原文"), 5000, "error");
       return;
     }
-    if (!bookId) return;
-    void this.jumpToReading(bookId, cfi);
+    void this.jumpToReading(link);
   };
 
-  /** 跳转到阅读批注位置 */
-  private async jumpToReading(bookId: string, cfi: string): Promise<void> {
+  /** 跳转到阅读批注位置（深链） */
+  private async jumpToReading(link: BookDeepLink): Promise<void> {
     try {
-      await this.readerDock?.tabController?.focusAnnotation(bookId, cfi);
+      const res = await this.readerDock?.tabController?.openDeepLink(link);
+      // 只有「真的找不到这本书」才弹红条；not-ready 是 Tab/浮层挂载慢，书已经打开了，
+      // 此时吓用户「书不在书架」是误报。
+      if (res && res.ok === false && res.reason !== "not-ready") {
+        // 书 id 失配 + 书名也没唯一命中：多半是换了文件 / 改了书名 / 书已删除
+        showMessage(
+          t("这本书记录已不在书架（可能已删除或换了版本），无法回跳"),
+          6000,
+          "error",
+        );
+      }
     } catch (e) {
-      getLogger().warn("[RE 阅读器] 跳转到阅读批注失败", { data: { bookId, cfi }, error: e });
+      getLogger().warn("[RE 阅读器] 跳转到阅读批注失败", { data: { bookId: link?.bookId, cfi: link?.cfi }, error: e });
+      showMessage(t("跳转失败，请从书架重新打开这本书"), 5000, "error");
     }
   }
 
@@ -920,6 +957,12 @@ export class ReaderPlugin extends Plugin {
       disposeReaderBridge();
     } catch {
       /* 桥未绑定时忽略 */
+    }
+    // 2026-12-16：笔记卡片页签先关（视图持有批注 store 订阅）
+    try {
+      this.notesTabs?.dispose();
+    } catch (e) {
+      getLogger().warn("[RE 阅读器] 卸载时关闭笔记卡片页签失败", { error: e });
     }
     // 2026-11-05：先关 AI 页签（其轮询会读取活动 ReaderView），再销毁阅读器
     try {

@@ -33,8 +33,11 @@
 
 import { logSwallow } from "./safe.ts";
 
-/** 浮层角色：底层书架 / 顶层阅读（与思阅「一次一本」模型一致） */
-export type MobileOverlayRole = "shelf" | "reader";
+/**
+ * 浮层角色：底层书架 / 中间的笔记卡片（2026-12-16）/ 顶层阅读。
+ * 高度顺序由 open 的先后（refreshLayerZIndex）决定：书架 → 笔记卡片 → 阅读。
+ */
+export type MobileOverlayRole = "shelf" | "notes" | "reader";
 
 /** 层挂载后由调用方返回的句柄（destroy 用于卸载 Svelte 组件） */
 export interface MobileOverlayLayerHandle {

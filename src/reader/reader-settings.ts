@@ -284,6 +284,16 @@ export interface ReaderNoteSettings {
   linkFormat: string;
   /** 标注标签预设（textarea，每行一个或中文逗号分隔） */
   tagPresets: string;
+  /**
+   * 发送笔记时附带回原文链接（默认 true，2026-12-12 新增）。
+   *
+   * 关掉后：划词模板里的 `{{link}}` 留空，AI 笔记的「> [回原文](…)」整行不写。
+   * 为什么必须是开关、不能只让人删模板里的 `{{link}}`：AI 笔记那条路
+   * （`ai-note-plan.ts composeNoteMarkdown`）**不读模板**，写死深链；只有
+   * `buildBookDeepLinkUrl()` 一处收口才能同时管住两条路。
+   * 只影响「以后生成的」笔记，旧笔记里的链接不动。
+   */
+  attachLink?: boolean;
 }
 
 /**
@@ -950,6 +960,9 @@ export const READER_DEFAULT_SETTINGS: ReaderSettings = {
     linkFormat:
       "> {{text}}\n>\n> ——《{{bookTitle}}》{{author}} · {{chapter}}\n\n{{note}}\n\n{{link}}",
     tagPresets: "未分组\n生词\n句法\n文化\n逻辑",
+    // 2026-12-12：出厂带链接（老档没有这个键，合并默认值后同样是 true）；
+    // 不想要的人到「设置 → 模板定制 → 附带回原文链接」关掉。
+    attachLink: true,
   },
 };
 

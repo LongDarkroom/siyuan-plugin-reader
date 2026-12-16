@@ -35,6 +35,7 @@
   let sendPos: NoteInsertPosition = "clipboard";
   let sendPreset: NoteTemplatePreset = "simple";
   let sendTpl = "";
+  let attachLink = true;
   let exportPreset = ""; // TEMPLATE_PRESETS 的 id；"" = 手改自定义
   let exportTpl = "";
 
@@ -43,12 +44,19 @@
     sendPos = (note.insertPosition as NoteInsertPosition) || "clipboard";
     sendPreset = (note.templatePreset as NoteTemplatePreset) || "simple";
     sendTpl = String(note.linkFormat ?? "");
+    attachLink = note.attachLink !== false;
     exportPreset = String(settings?.exportTemplatePreset ?? "");
     exportTpl = String(settings?.exportTemplate ?? "");
   });
 
   function change(path: string, value: any) {
     dispatch("change", { path, value });
+  }
+
+  /** 「附带回原文链接」开关：模板 {{link}} 与 AI 笔记的「回原文」一起受控 */
+  function pickAttachLink(v: boolean) {
+    attachLink = v;
+    change("note.attachLink", v);
   }
 
   const SEND_POSITIONS: NoteInsertPosition[] = ["clipboard", "doc"];
@@ -143,6 +151,23 @@
             <option value={p.id}>{p.label}</option>
           {/each}
         </select>
+      </div>
+    </div>
+
+    <div class="rw-row">
+      <div class="rw-label">
+        <span class="rw-label-text">{t("附带回原文链接")}</span>
+        <span class="rw-hint">{t("关掉后发送的笔记里不带链接（模板里的 {{link}} 留空，AI 笔记的「回原文」也不写）")}</span>
+      </div>
+      <div class="rw-control">
+        <label class="rw-switch">
+          <input
+            type="checkbox"
+            checked={attachLink}
+            on:change={(e) => pickAttachLink(e.currentTarget.checked)}
+          />
+          <span class="rw-switch-track"><span class="rw-switch-thumb"></span></span>
+        </label>
       </div>
     </div>
 

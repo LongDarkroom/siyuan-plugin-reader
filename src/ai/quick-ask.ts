@@ -100,6 +100,13 @@ export async function runQuickAsk(opts: {
   return requestAIStream({
     messages: buildQuickAskMessages(opts.input),
     settings: opts.settings,
+    /**
+     * 🔴 必须显式关掉：持久化设置里 `jsonMode` 默认 true（给「收藏/批注」那种
+     * 结构化交互用的），透传下去会在请求里带 `response_format:{type:"json_object"}`，
+     * 模型于是把整段回答塞进 `{"text":"…"}` 交回来 —— 2026-12-12 用户截图里的
+     * 「满屏花括号 + \n」就是这个。小窗要的是 markdown 直出，不是 JSON。
+     */
+    jsonMode: false,
     signal: opts.signal,
     onToken: opts.onToken,
     onReasoning: opts.onReasoning,

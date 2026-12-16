@@ -14,6 +14,7 @@
   import { createEventDispatcher, onDestroy, tick } from "svelte";
   import { t } from "../i18n/index.ts";
   import { renderAnswer, answerBlocks, blockToMarkdown } from "../ai/quick-render.ts";
+  import { clampCardSize, readQuickCardSize, writeQuickCardSize, type QuickCardSize } from "./ai-quick-size.ts";
 
   const dispatch = createEventDispatcher<{
     close: void;
@@ -44,6 +45,23 @@
   /** 视口尺寸（由父级给 readerView 的实测值，避免容器有偏移时夹错边） */
   export let viewW = 1024;
   export let viewH = 800;
+
+  /**
+   * 用户拖出来的尺寸（null = 从没拖过，按默认口径：宽 384、高度跟内容走）。
+   * 初值来自 cookie —— 选型理由见 `ai-quick-size.ts` 头注释（localStorage 按端口隔离，
+   * 桌面端每次重启换端口就是空桶；设置档又会跟着同步跑到手机上去）。
+   */
+  let size: QuickCardSize | null = readQuickCardSize();
+  /** 拖拽起点（pointerdown 时把实测尺寸快照下来，move 只算差值，不吃累积误差） */
+  let resizing: { x: number; y: number; w: number; h: number } | null = null;
+  /**
+   * 实际生效的尺寸：记忆值再按**当前**视口收一次。
+   * 为什么不能直接用记忆值：在 27 寸上拖到 700×800，换到半屏窗口再开窗，
+   * 卡片会有一半在屏幕外（cookie 是持久化的，视口不是）。
+   */
+  $: effSize = size ? clampCardSize(size, { w: viewW, h: viewH }) : null;
+  /** 尺寸只在「拖过之后」才写死；没拖过时保持 CSS 的自适应口径 */
+  $: sizedStyle = effSize ? `width:${effSize.w}px; height:${effSize.h}px;` : "";
 
   let cardEl: HTMLElement | null = null;
   let mdEl: HTMLElement | null = null;
@@ -180,8 +198,7 @@
   }
 
   /* ---- 固定后可拖头部（和视觉稿同一手感） ---- */
-  let drag: { dx: number; dy: number } | null = null;
-  function onHeadDown(e: PointerEvent): void {
+  let drag: { dx: number; dy: number } | null = null;  function onHeadDown(e: PointerEvent): void {
     if (!pinned) return;
     if ((e.target as HTMLElement)?.closest("button")) return;
     const r = cardEl?.getBoundingClientRect();
@@ -200,6 +217,44 @@
     drag = null;
   }
 
+  /* ---- 右下角拖拽改尺寸（2026-12-12 用户要求） ----
+     只改尺寸、不改位置：左上角钉住，往右下长，松手后再夹回视口。
+     用 setPointerCapture 而不是往 window 挂 move —— 拖出卡片边界、甚至拖到 iframe
+     上面时事件仍然回到手柄，不会「拖一半断了」。 */
+  function onGripDown(e: PointerEvent): void {
+    if (!cardEl) return;
+    e.preventDefault(); // 别让它变成选区/拖图
+    e.stopPropagation(); // 也不会被头部的「固定后可拖」接走
+    resizing = { x: e.clientX, y: e.clientY, w: cardEl.offsetWidth, h: cardEl.offsetHeight };
+    (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+  }
+  function onGripMove(e: PointerEvent): void {
+    if (!resizing) return;
+    // 上限按「卡片左/上边到视口边还剩多少」算，而不是整个视口：
+    // 卡片本来就摆在偏右下时，按视口算宽度会让右边缘直接出屏。
+    const roomW = (viewW || window.innerWidth) - posLeft;
+    const roomH = (viewH || window.innerHeight) - posTop;
+    size = clampCardSize(
+      { w: resizing.w + (e.clientX - resizing.x), h: resizing.h + (e.clientY - resizing.y) },
+      { w: roomW, h: roomH },
+    );
+  }
+  function onGripUp(): void {
+    if (!resizing) return;
+    resizing = null;
+    // 落盘只在松手时做：拖的过程中每帧写 cookie，既没必要也会被浏览器节流
+    if (effSize) writeQuickCardSize(effSize);
+    void clampIntoView(); // 变大后右/下边可能出屏，按实测尺寸夹回来
+  }
+  /** 双击手柄 = 忘掉记忆，回到「宽 384 + 高度自适应」 */
+  function onGripReset(e: MouseEvent): void {
+    e.preventDefault();
+    e.stopPropagation();
+    size = null;
+    writeQuickCardSize(null);
+    void clampIntoView();
+  }
+
   onDestroy(() => {
     if (renderTimer) clearTimeout(renderTimer);
   });
@@ -212,9 +267,10 @@
       class="aiq-card"
       class:sheet
       class:pinned
+      class:sized={!!effSize}
       class:placing={!md && loading}
       bind:this={cardEl}
-      style={sheet ? "" : `left:${posLeft}px; top:${posTop}px;`}
+      style={sheet ? "" : `left:${posLeft}px; top:${posTop}px; ${sizedStyle}`}
       role="dialog"
       aria-label={t("解释选中的文字")}>
       <div
@@ -282,6 +338,25 @@
           {pickedCount > 0 ? `${t("存为批注")} · ${pickedCount} ${t("段")}` : t("存为批注")}
         </button>
       </div>
+
+      <!-- 右下角尺寸手柄：手机上小窗是贴底抽屉，不给拖（会跟手势打架） -->
+      {#if !sheet}
+        <button
+          type="button"
+          class="aiq-grip"
+          class:on={!!effSize}
+          title={t("拖拽调整窗口大小（双击还原）")}
+          aria-label={t("拖拽调整窗口大小（双击还原）")}
+          on:pointerdown={onGripDown}
+          on:pointermove={onGripMove}
+          on:pointerup={onGripUp}
+          on:pointercancel={onGripUp}
+          on:dblclick={onGripReset}>
+          <svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true">
+            <path d="M9 3.5L3.5 9M9 7L7 9" />
+          </svg>
+        </button>
+      {/if}
     </div>
   </div>
 {/if}
@@ -300,6 +375,7 @@
     display: flex;
     flex-direction: column;
     width: min(384px, calc(100% - 16px));
+    max-width: calc(100% - 16px);
     max-height: min(70vh, 560px);
     border-radius: 14px;
     background: var(--an-sheet-bg, var(--b3-theme-surface, #fff));
@@ -308,6 +384,9 @@
     pointer-events: auto;
     overflow: hidden;
   }
+
+  /* 拖过尺寸之后：高度由用户定，70vh 那个默认上限得让开，否则拖到 600px 会被截回 */
+  .aiq-card.sized { max-height: min(86vh, 900px); }
 
   /* 入场：只淡入上移，不做 scale（缩放会让 Lute 排版在动画中重排，看着抖） */
   .aiq-card.placing {
@@ -369,6 +448,8 @@
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
+    /* 卡片自己滚到头时不要把滚轮交给外层（外层是翻页/宿主，会「滚着滚着翻页了」） */
+    overscroll-behavior: contain;
     padding: 10px 16px 10px 30px;
     scrollbar-width: thin;
   }
@@ -388,6 +469,14 @@
     margin: 0 !important;
     gap: 0 !important;
     min-height: 0;
+    /* 🔴 字号/行高必须在这里钉死（2026-12-12 实测）：思源 base.css 里有一条把
+       `.b3-typography` / `.protyle-wysiwyg` / `.table__cell-rich` 三个类一起命中的规则，
+       字号取 `var(--b3-font-size-editor)`，也就是「设置 → 编辑器 → 字号」（用户这台是 18px）。
+       Lute 出来的这层 .protyle-wysiwyg 是**元素自身**命中那条规则，继承永远打不过它，
+       于是卡片正文变成 18px（比批注卡的 13.5px 大一圈，标题/列表全跟着放大，像没排版）。
+       与批注卡 2026-11-06 的 `font-size:inherit` 是同一个坑，这里同样用 !important 兜住。 */
+    font-size: inherit !important;
+    line-height: inherit !important;
   }
   /* 块自带 4px padding + 2px margin：每段白拿 12px，段距会接近一行 */
   .aiq-md :global(.protyle-wysiwyg [data-node-id]) {
@@ -536,7 +625,8 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 8px 10px 9px 12px;
+    /* 右内边距 20：右下角留给尺寸手柄，不然「存为批注」的右下角会被手柄压住 */
+    padding: 8px 20px 9px 12px;
     border-top: 1px solid var(--an-hair, rgba(0, 0, 0, 0.07));
   }
   .aiq-ghost, .aiq-scope, .aiq-primary {
@@ -574,6 +664,37 @@
   .aiq-primary:hover:not(:disabled) { filter: brightness(1.06); }
   .aiq-primary:disabled { opacity: 0.55; cursor: default; }
   .aiq-primary svg { width: 13px; height: 13px; }
+
+  /* ---- 右下角尺寸手柄（桌面专属） ----
+     平时几乎隐形（只画两道斜线），卡片悬停时加深；拖过一次后常显，提醒「这卡你现在多大了」。
+     盒模型必须 padding:0 + border-box：UA 默认 padding 会把 10px 的图标挤出盒子。 */
+  .aiq-grip {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    display: inline-flex;
+    align-items: flex-end;
+    justify-content: flex-end;
+    width: 16px;
+    height: 16px;
+    padding: 0 2px 2px 0;
+    box-sizing: border-box;
+    border: none;
+    border-radius: 0 0 14px 0;
+    background: none;
+    color: var(--rwd-pop-dim, rgba(0, 0, 0, 0.35));
+    cursor: nwse-resize;
+    opacity: 0;
+    /* 不悬停时手指/鼠标不该在「看不见的 16px 角落」误触：先关事件，悬停再开 */
+    pointer-events: none;
+    transition: opacity 0.14s, color 0.14s;
+    touch-action: none;
+  }
+  .aiq-grip svg { width: 10px; height: 10px; }
+  .aiq-grip.on { opacity: 0.75; color: var(--an-accent, #378add); pointer-events: auto; }
+  .aiq-card:hover .aiq-grip { opacity: 1; pointer-events: auto; }
+  .aiq-grip:hover { color: var(--rwd-pop-fg, inherit); }
+  .aiq-grip.on:hover { color: var(--an-accent, #378add); }
 
   /* ---- 手机：贴底抽屉（图钉隐藏，靠关闭/遮罩退出） ---- */
   .aiq-layer.sheet { pointer-events: auto; }

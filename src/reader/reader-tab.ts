@@ -16,6 +16,7 @@ import { waitForLaunchIdle } from "./reader-launch.ts";
 import ReaderView from "./ReaderView.svelte";
 import { openTab, showMessage } from "siyuan";
 import type { BookshelfStore } from "./bookshelf-store";
+import { matchBookByTitle, type BookDeepLink } from "./book-deeplink.ts";
 import type { ReaderSettingsStore } from "./reader-settings";
 import type { FontStore } from "./reader-fonts";
 import type { VocabSeed } from "./vocab-store.ts";
@@ -177,6 +178,8 @@ export class ReaderTabController {
       sessionIO: (self.plugin as any)?.getAiSessionIO?.() ?? undefined,
       // 2026-11-06：桌面 AI 入口 → 思源右侧停靠栏（手机端 ReaderView 走全屏浮层）
       onOpenAiDock: (bid: string) => (self.plugin as any)?.openAiDock?.(bid),
+      // 2026-12-16：保存笔记 Toast「查看全部笔记 →」→ 打开笔记卡片（桌面页签 / 手机浮层）
+      onOpenNotes: () => (self.plugin as any)?.openNotesTab?.(),
       // 2026-11-06：划词「问 AI」优先投到已打开的 AI 页签，否则打开右栏并带入选段
       onAskAiInDock: (bid: string, quote: any) => (self.plugin as any)?.askAiInDock?.(bid, quote) ?? false,
       onSaveTencentLock: (chars: number) => (self.plugin as any)?.saveTencentCharsLock?.(chars) ?? Promise.resolve(),
@@ -371,14 +374,37 @@ export class ReaderTabController {
     }
   }
 
-  /** 打开一本书的阅读 Tab；已打开则聚焦（不重复开），未打开则新建并激活 */
-  async openBookTab(bookId: string, title?: string): Promise<void> {
+  /**
+   * 打开阅读 Tab 时是否默认分屏（右侧）。
+   * 对齐思源自身「搜索结果打开」的口径：用户关了「打开页签时不分屏」才分屏；
+   * 窗口够宽（>1024）或已经处于分屏布局时才新开右栏，窄窗口保持单栏。
+   */
+  private shouldSplitOnOpen(): boolean {
+    try {
+      const cfg = (window as any).siyuan?.config?.fileTree;
+      if (cfg?.noSplitScreenWhenOpenTab) return false;
+      const center = (window as any).siyuan?.layout?.centerLayout;
+      const wnds = Array.isArray(center?.children) ? center.children.length : 0;
+      return wnds > 1 || window.innerWidth > 1024;
+    } catch (__swallowErr) {
+      logSwallow(__swallowErr, "reader-tab.ts · shouldSplitOnOpen", "debug");
+      return false;
+    }
+  }
+
+  /**
+   * 打开一本书的阅读 Tab；已打开则聚焦（不重复开），未打开则新建并激活。
+   * opts.split=true（笔记卡片「回原文」）：桌面端默认在右侧分屏打开，
+   * 左栏保留笔记卡片，形成「左卡片 / 右正文」对照（用户 2026-12-16 需求）。
+   */
+  async openBookTab(bookId: string, title?: string, opts?: { split?: boolean }): Promise<void> {
     // 2026-10-26 路线 A：思源移动端 openTab 无实现 → ReaderView 改由**全屏浮层**承载
     // （对标「思阅」SiReader：同一浮层容器内换层，一次一本，关书回书架）。
     if (isMobile()) {
       this.openBookOverlay(bookId, title);
       return;
     }
+    const split = !!opts?.split && this.shouldSplitOnOpen();
     const existing = this.openTabs.get(bookId);
     if (existing?.tab) {
       try {
@@ -418,6 +444,8 @@ export class ReaderTabController {
         },
         keepCursor: false,
         openNewTab: true,
+        // position: "right" → 思源 openFile 在当前 Wnd 右侧新开一栏（已分屏且同方向则复用右栏）
+        ...(split ? { position: "right" as const } : {}),
         afterOpen: () => {
           // 打开后显式切换到新书页签，确保界面自动跳转定位到阅读窗口
           // addTab 的 init 已把 tab 记录到 openTabs，因此从 map 中取最可靠
@@ -662,15 +690,74 @@ export class ReaderTabController {
   }
 
   /**
+   * 深链（「回原文」）统一入口（2026-12-12）。
+   *
+   * 与 `focusAnnotation(bookId, cfi)` 的差别只有两点，但都很关键：
+   *  ① **先查书在不在**：书 id 是内容指纹，换版本 / 改书名就变 ⇒ 旧链接必然失配。
+   *     失配时按书名在书架里找**唯一**同名书兜底（`matchBookByTitle`，有歧义就放弃）；
+   *  ② 找不到就**如实返回失败**，由调用方提示用户。旧实现直接开 Tab →
+   *     ReaderView 里 `store.get()` 为空 → 报「书籍不存在」，用户只看到一片死寂。
+   *
+   * 另外把 `anchorText` 透给 ReaderView：cfi 只到元素级，元素跨页时靠它补页内偏移。
+   */
+  async openDeepLink(
+    link: BookDeepLink | null,
+  ): Promise<{ ok: boolean; reason?: "missing" | "empty" | "not-ready"; bookId?: string; byTitle?: boolean }> {
+    if (!link?.bookId) return { ok: false, reason: "empty" };
+    const store = this.stores.store;
+    let id = link.bookId;
+    let byTitle = false;
+    if (!store.get(id)) {
+      const hit = matchBookByTitle(store.list, link.title || "");
+      if (!hit) {
+        getLogger().warn("[REword] 回原文链接失效：bookId 不在书架，书名也找不到唯一同名书", {
+          data: { bookId: link.bookId, title: link.title },
+        });
+        return { ok: false, reason: "missing" };
+      }
+      byTitle = true;
+      getLogger().info("[REword] 回原文链接按书名兜底命中", {
+        data: { oldId: link.bookId, newId: hit, title: link.title },
+      });
+      id = hit;
+    }
+    try {
+      await this.openBookTab(id, store.get(id)?.title);
+    } catch (e) {
+      console.warn("[REword] openDeepLink 打开阅读 Tab 失败:", e);
+    }
+    // 同 focusAnnotation：comp 可能还没挂载完，短暂轮询
+    let comp: any = null;
+    for (let i = 0; i < 12; i++) {
+      comp = this.openTabs.get(id)?.comp;
+      if (comp?.focusAnnotation) break;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    if (!comp?.focusAnnotation) {
+      // 与「书不存在」区分：Tab / 移动端浮层挂载慢一点而已，书是打开了，只是没法跳
+      console.warn("[REword] openDeepLink 未找到 ReaderView 实例", { bookId: id });
+      return { ok: false, reason: "not-ready", bookId: id, byTitle };
+    }
+    // cfi 缺失（只有书名 + 文字锚的极端情况）→ 书打开就算完成，不乱跳
+    if (!link.cfi) return { ok: true, bookId: id, byTitle };
+    try {
+      await comp.focusAnnotation(link.cfi, link.anchorText);
+    } catch (e) {
+      console.warn("[REword] openDeepLink 调用 ReaderView.focusAnnotation 失败:", e);
+    }
+    return { ok: true, bookId: id, byTitle };
+  }
+
+  /**
    * C 跳转定位（**统一入口**）：打开（或聚焦）书的阅读 Tab，把整条标注记录交给 ReaderView，
    * 由它按 cfi / page / rect 自行分支定位（含 flashRect 闪烁强调）。
    * 与 focusAnnotation 的区别：后者只接受 cfi，而 PDF 文本标注只有 page —— 传进来会撞上
    * 上面的 `if (!bookId || !cfi) return` 静默失败。统一入口覆盖四类标注。
    */
-  async focusAnnotationRecord(bookId: string, ann: any): Promise<void> {
+  async focusAnnotationRecord(bookId: string, ann: any, opts?: { split?: boolean }): Promise<void> {
     if (!bookId || !ann) return;
     try {
-      await this.openBookTab(bookId);
+      await this.openBookTab(bookId, undefined, { split: !!opts?.split });
     } catch (e) {
       console.warn("[REword] focusAnnotationRecord 打开阅读 Tab 失败:", e);
     }
