@@ -2327,6 +2327,13 @@ import { getLogger } from "../core/logger.ts";
   let suppressRestoreAnchorUntil = 0;
   /** 最近一次用户真实手势时刻（见 markUserGesture / alignToDeepLinkAnchor） */
   let lastUserGestureAt = 0;
+  /**
+   * 2026-12-18：显式跳转（卡片点原文 / 深链）期间的落盘冻结截止时间。
+   * goTo 会派发若干「中间 relocate」（含折叠到封面首元素的 collapsed range），
+   * 这些位置不是用户落点，一旦落盘就会把真实进度覆盖成封面（实测事故）。
+   * 跳转全程冻结，稳定后由调用方按 view.lastLocation 主动写一次真实落点。
+   */
+  let navigateFreezeUntil = 0;
   let restoreSettleTimers: any[] = [];
   /** 当前用户位置的文本指纹（随进度一起落盘；与布局无关） */
   let anchorText = "";
@@ -2343,6 +2350,9 @@ import { getLogger } from "../core/logger.ts";
    * 否则会把用户真实翻页的位置吞掉，那才是真的丢进度。
    */
   function positionFrozen(): boolean {
+    // 显式跳转期间一律冻结：goTo 的中间 relocate（尤其 collapsed-range 的封面位置）
+    // 不是用户落点，落盘会把真实进度写坏成封面（2026-12-18 实测事故）。
+    if (Date.now() < navigateFreezeUntil) return true;
     if (progressRestoreInFlight) return true;
     if (userMovedSinceRestore) return false;
     if (restoreAnchor && Date.now() < restoreAnchor.until) return true;
@@ -5382,6 +5392,9 @@ import { getLogger } from "../core/logger.ts";
     // 「用户已经自己动了」—— 那种情况下 900/1800ms 的补位必须让路，
     // 否则刚点完链接又自己滚了一下，会被拽回去。
     lastUserGestureAt = Date.now();
+    // 2026-12-18：用户自己在跳转后翻页/滚动 → 立刻解除跳转落盘冻结，
+    // 之后的真实 relocate 正常落盘（否则 2.4s 内的翻页被吞掉，进度落后）。
+    if (navigateFreezeUntil) navigateFreezeUntil = 0;
     if (!restoreAnchor) return;
     restoreAnchor = null;
     userMovedSinceRestore = true;
@@ -13052,14 +13065,13 @@ import { getLogger } from "../core/logger.ts";
       if (lastUserGestureAt > jumpAt) return;
       const cur = textFromRange((view as any)?.lastLocation?.range ?? null);
       if (sameAnchorText(cur, text)) return;
-      const idxRaw = Number((view as any)?.lastLocation?.index);
-      const idx = Number.isFinite(idxRaw) && idxRaw >= 0 ? idxRaw : 0;
-      const doc = sectionDocOf(idx);
-      if (!doc) return;
-      const range = findTextRange(doc, text);
-      if (!range) return;
-      console.info("[REword] 深链按文字锚补位", { why, index: idx, want: text.slice(0, 12) });
-      void goToLocator(view, { kind: "section", index: idx, anchor: () => range }, locatorCtx());
+      // 2026-12-18：跨所有已加载 section 找锚 —— 旧版只看 view.lastLocation.index，
+      // 若 goTo 落到错节（range 解析失败时 foliate 会落到该节开头），真锚在别的节就永远
+      // 找不到，视口停在错处并被后续 relocate 写成坏进度。
+      const hit = findAnchorInLoadedSections(text);
+      if (!hit) return;
+      console.info("[REword] 深链按文字锚补位", { why, index: hit.index, want: text.slice(0, 12) });
+      void goToLocator(view, { kind: "section", index: hit.index, anchor: () => hit.range }, locatorCtx());
     };
     for (const ms of [260, 900, 1800]) setTimeout(() => run(`deeplink@${ms}`), ms);
   }
@@ -13113,16 +13125,75 @@ import { getLogger } from "../core/logger.ts";
    */
   export async function focusAnnotationRecord(ann: any) {
     if (!ann) return;
-    // 与 focusAnnotation 同款：等待 foliate view 就绪（书籍异步加载，openBookTab 返回时未必挂载完）
+    // 2026-12-18 事故复盘：上版在这里清了 restoreAnchor + 设 suppressRestoreAnchorUntil，
+    // 副作用是解开了 positionFrozen() 的落盘闸门 —— goTo 途中 foliate 派发的
+    // 「折叠到封面首元素」的 collapsed-range relocate 被当成有效进度写盘（cfi=/6/2、fraction=0），
+    // 下次开书就停在封面。实测存档 anchorText 在 part0005、cfi 却在封面，坐实是写盘覆盖。
+    // 正解：跳转全程「冻结落盘」，稳定后只按真实落点写一次。
+    navigateFreezeUntil = Date.now() + 2400; // 覆盖 goTo + 三道文字锚补位（260/900/1800ms）
+    // 仍压制恢复校准（防止 settle 把视口拽回旧进度），但不再清 restoreAnchor 去解冻落盘。
+    suppressRestoreAnchorUntil = Date.now() + 8000;
+    for (const tm of restoreSettleTimers) clearTimeout(tm);
+    restoreSettleTimers = [];
+    // ⚠️ 不能只看 view.goTo：<reword-foliate-view> 是自定义元素，goTo 在原型上，
+    // 元素一 new 出来就存在，但此时 DocumentLoader.openView / view.init 还没跑，
+    // view.book / renderer 为空，goTo 会被 foliate 静默 catch（没有任何报错，就是没跳）。
+    // opened 在 openBook 末尾（init + 版式 + 目录全做完）才置 true，才是真就绪。
     let tries = 0;
-    while (tries < 25) {
-      if (view && typeof (view as any).goTo === "function") break;
+    while (tries < 75) {
+      if (opened && view && (view as any).book?.sections?.length > 0) break;
       await new Promise((r) => setTimeout(r, 120));
       tries++;
     }
     await jumpAnnot(ann);
+    // CFI 只到元素级：跨页时落在元素起点，视觉上偏几行 —— 用卡片划线原文补一次页内偏移
+    // （alignToDeepLinkAnchor 已改为跨所有已加载 section 找锚）
+    if (!isPdfBook() && typeof ann.selectedText === "string" && ann.selectedText) {
+      alignToDeepLinkAnchor(ann.selectedText);
+    }
+    // 等补位跑完 + 冻结窗口结束，取真实落点写一次进度（冻结期内的中间 relocate 全被挡掉）。
+    // 对齐到 navigateFreezeUntil（2400ms）之后再读 view.lastLocation，确保是最终稳定落点。
+    const waitMs = Math.max(0, navigateFreezeUntil - Date.now() + 60);
+    await new Promise((r) => setTimeout(r, waitMs));
+    commitNavigatedProgress(ann);
     // EPUB：jumpAnnot 的 cfi 分支只 goTo 不弹气泡，这里补上（与 focusAnnotation 体验一致）
     if (!isPdfBook() && typeof ann.cfi === "string" && ann.cfi) showViewerForCfi(ann.cfi);
+  }
+
+  /**
+   * 显式跳转成功后，按 foliate 的真实落点写一次进度。
+   * 冻结期内的中间 relocate 都不落盘，只有这里这一笔代表用户最终位置 ——
+   * 避免把 goTo 途中的封面 collapsed-range 写成真实进度（2026-12-18 事故）。
+   */
+  function commitNavigatedProgress(ann: any): void {
+    if (isDestroyed || !view) return;
+    const loc: any = (view as any).lastLocation;
+    if (!loc) return;
+    const payload: any = {};
+    if (typeof loc.fraction === "number" && Number.isFinite(loc.fraction)) payload.fraction = loc.fraction;
+    if (typeof loc.cfi === "string" && loc.cfi) payload.cfi = loc.cfi;
+    else if (typeof ann.cfi === "string" && ann.cfi) payload.cfi = ann.cfi; // 真落点没 cfi 时退回批注 cfi
+    const anchorNow = textFromRange(loc.range ?? null);
+    // 落点校验：真实落点的首段文字必须命中批注划线文字（前 10 字），否则说明 goTo 没落到
+    // 目标（可能停在封面），此时绝不写盘 —— 宁可保留旧进度，也不能把封面写成用户位置。
+    if (typeof ann.selectedText === "string" && ann.selectedText && anchorNow) {
+      if (!sameAnchorText(anchorNow, ann.selectedText)) {
+        console.warn("[REword] 跳原文落点未命中划线，跳过写盘（保留原进度）", {
+          got: anchorNow.slice(0, 12), want: String(ann.selectedText).slice(0, 12),
+        });
+        return;
+      }
+    }
+    if (anchorNow) payload.anchorText = anchorNow;
+    else if (typeof ann.selectedText === "string" && ann.selectedText) payload.anchorText = ann.selectedText;
+    if (!Object.keys(payload).length) return;
+    // 直接落盘（不进 600ms 防抖）—— 这是跳转的终结写入，必须生效。
+    pendingSave = null;
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    if (bookId) {
+      void store.saveProgress(bookId, payload).catch(() => {});
+      lastKnownProgress = { ...(lastKnownProgress || {}), ...payload };
+    }
   }
 
   function showToolbarFor(sel: ReaderSel) {
