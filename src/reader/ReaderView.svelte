@@ -2375,14 +2375,12 @@ import { getLogger } from "../core/logger.ts";
     if (isPdfBook()) { restoreAnchor = null; return; } // PDF 是固定版式，页级定位就够
     const cur = textFromRange((view as any)?.lastLocation?.range ?? null);
     if (sameAnchorText(cur, a.text)) { restoreAnchor = null; return; }
-    const idxRaw = Number((view as any)?.lastLocation?.index);
-    const idx = Number.isFinite(idxRaw) && idxRaw >= 0 ? idxRaw : 0;
-    const doc = sectionDocOf(idx);
-    if (!doc) return;
-    const range = findTextRange(doc, a.text);
-    if (!range) { restoreAnchor = null; return; }
-    console.info("[REword] 文本锚纠偏", { why, index: idx, want: a.text.slice(0, 12), got: cur.slice(0, 12) });
-    void goToLocator(view, { kind: "section", index: idx, anchor: () => range }, locatorCtx());
+    // 2026-12-17：跨所有已加载 section 找锚，不再只看当前 section ——
+    // 旧版落地偏到别的章节时，真锚在别处，settle 永远找不到 ⇒ 卡在错位置。
+    const hit = findAnchorInLoadedSections(a.text);
+    if (!hit) { restoreAnchor = null; return; }
+    console.info("[REword] 文本锚纠偏", { why, index: hit.index, want: a.text.slice(0, 12), got: cur.slice(0, 12) });
+    void goToLocator(view, { kind: "section", index: hit.index, anchor: () => hit.range }, locatorCtx());
   }
 
   /**
@@ -2405,6 +2403,74 @@ import { getLogger } from "../core/logger.ts";
     if (!range) return;
     console.info("[REword] 重排后按文本锚微调", { why, index: idx, want: text.slice(0, 12) });
     void goToLocator(view, { kind: "section", index: idx, anchor: () => range }, locatorCtx());
+  }
+
+  /**
+   * 跨全部已加载 section 找一段文字的 range（2026-12-17）。
+   * alignToRestoreAnchor 只看当前 section —— 若 cfi/fraction 把落点带错章节，
+   * 真锚在别的 section 里就永远找不到，用户卡在开头。这里遍历 renderer 里所有
+   * 已渲染的文档，命中即返回 { index, range }；找不到返回 null（绝不乱跳）。
+   */
+  function findAnchorInLoadedSections(text: string): { index: number; range: Range } | null {
+    const key = normalizeAnchorText(text);
+    if (!key || !view) return null;
+    try {
+      const contents: any[] = (view?.renderer as any)?.getContents?.() ?? [];
+      // 先查当前 section（最常见、最快），再查其余
+      const curIdx = Number((view as any)?.lastLocation?.index);
+      const ordered = [...contents].sort((a, b) => {
+        const ac = Number(a?.index) === curIdx ? 0 : 1;
+        const bc = Number(b?.index) === curIdx ? 0 : 1;
+        return ac - bc;
+      });
+      for (const c of ordered) {
+        if (!c?.doc) continue;
+        const range = findTextRange(c.doc, key);
+        if (range) return { index: Number(c.index), range };
+      }
+    } catch { /* 渲染器还没就绪：放弃，交给后续 settle 定时器 */ }
+    return null;
+  }
+
+  /**
+   * 开书恢复的第三道兜底：cfi / fraction 都落不准时，用页首文字指纹找回那段话。
+   *
+   * 落点错时目标 section 可能根本没加载 —— 所以不能只在「已加载文档」里找。
+   * 借 foliate 的能力：renderer.goTo({ index, anchor:(doc)=>range }) 会先加载该
+   * section，再把 anchor 函数交给它刚渲染出的 document 求值。section 下标从存档
+   * CFI 反解（那步已探活过，index 可信），anchor 函数里再按指纹精确定位到段。
+   * 找不到就返回 0（该 section 开头）—— 至少回到正确的章，而不是全书开头。
+   */
+  async function recoverByAnchorText(text: string, cfi?: string): Promise<boolean> {
+    if (isPdfBook() || !view) return false;
+    const wanted = normalizeAnchorText(text);
+    if (!wanted) return false;
+    // 目标 section：优先用存档 cfi 反解（探活时已验证合法）
+    let index = -1;
+    if (typeof cfi === "string" && cfi.startsWith("epubcfi(")) {
+      try {
+        const nav = (view as any).resolveNavigation?.(cfi);
+        if (nav && typeof nav.index === "number" && nav.index >= 0) index = nav.index;
+      } catch { /* 反解失败：退回已加载章节里找 */ }
+    }
+    // cfi 反解不出下标时，退而在已加载文档里扫一遍
+    if (index < 0) {
+      const hit = findAnchorInLoadedSections(wanted);
+      if (!hit) return false;
+      try {
+        await goToLocator(view, { kind: "section", index: hit.index, anchor: () => hit.range }, locatorCtx());
+        return true;
+      } catch { return false; }
+    }
+    // foliate 会在加载目标 section 后调用 anchor(doc) —— 在那一刻按指纹定位
+    const anchorFn = (doc: Document): any => {
+      const range = findTextRange(doc, wanted);
+      return range ?? 0;
+    };
+    try {
+      await goToLocator(view, { kind: "section", index, anchor: anchorFn }, locatorCtx());
+      return true;
+    } catch { return false; }
   }
 
   /** 开书恢复后启动多道校准（用户一动即全部作废） */
@@ -4616,7 +4682,7 @@ import { getLogger } from "../core/logger.ts";
       //
       // 现在：PDF 用页码 → EPUB 用 cfi（先 resolveNavigation 探活，避免书文件变过后
       // cfi 失效直接落到开头）→ fraction → 文字开头。
-      let restoredBy: "page" | "cfi" | "fraction" | "start" = "start";
+      let restoredBy: "page" | "cfi" | "fraction" | "anchor" | "start" = "start";
       if (isPdfBook() && saved?.page && saved.page > 0 && pdfTotalSections > 0) {
         const frac = Math.min((saved.page - 1) / pdfTotalSections, 0.999);
         await view.init({ lastLocation: { fraction: frac }, showTextStart: false });
@@ -4659,7 +4725,8 @@ import { getLogger } from "../core/logger.ts";
           return { l, f };
         };
         const isTrusted = (f: number | null) =>
-          f != null && (restoredBy === "page" || savedFrac == null || Math.abs(f - savedFrac) < 0.08);
+          f != null && (restoredBy === "page" || restoredBy === "anchor"
+            || savedFrac == null || Math.abs(f - savedFrac) < 0.08);
 
         let { l: landed, f: landedFrac } = readLanded();
         // 第二道保险：cfi 语法合法但落点明显不在存档位置（元素被删 / 书换版本 /
@@ -4674,6 +4741,23 @@ import { getLogger } from "../core/logger.ts";
             landedFrac = after.f;
             restoredBy = "fraction";
           } catch { /* 重试失败：保持现状，下面按不可信处理（不回写） */ }
+        }
+        // 第三道保险（2026-12-17）：cfi / fraction 都落不准（书换版本、ID 断言失效、
+        // 元素被删）时，用「页首文字指纹」在正文里精确找回那段话。
+        // 这是最抗版式变化的锚 —— content 坐标，不依赖 section 下标 / fraction。
+        // 只在前两道都失败时跑，且用户一动手就由 markUserGesture 作废，不抢位置。
+        if (!isTrusted(landedFrac) && typeof saved?.anchorText === "string") {
+          const recovered = await recoverByAnchorText(
+            saved.anchorText,
+            typeof saved?.cfi === "string" ? saved.cfi : undefined,
+          );
+          if (recovered) {
+            const after = readLanded();
+            landed = after.l;
+            landedFrac = after.f;
+            restoredBy = "anchor";
+            console.info("[REword] 文字锚兜底恢复成功", { text: saved.anchorText.slice(0, 12), landedFrac });
+          }
         }
         const fix: any = {};
         if (isTrusted(landedFrac)) {
